@@ -590,8 +590,36 @@ export interface DropInfo {
     )[];
 }
 
+export interface DropZonePartingTargets {
+    axis: "x" | "y";
+    /** Leading sibling in visual axis order (always shifts `-shiftPx`; swapped for RTL / reversed flex). */
+    prev: HTMLElement;
+    /** Trailing sibling in visual axis order (always shifts `+shiftPx`; swapped for RTL / reversed flex). */
+    next: HTMLElement;
+    shiftPx: number;
+}
+
+/**
+ * Target returned by a container's `enableDropMode()` hook.
+ *
+ * Containers may advertise dropzones in two modes:
+ * - **Mounted (classic containers, e.g. ColumnPanel / FlowPanel):** `element` is inserted into the live DOM and
+ *   serves as map key, bounds source (`getBoundingClientRect()`), containment anchor, and optional hover-expansion target.
+ * - **Virtual (e.g. HtmlComponent):** `element` is a detached element used solely as the stable map key in
+ *   `editState.dropZones`, while `anchorElement` supplies the live container for occlusion, drag-containment, and
+ *   nested tie-breaking checks, `getBounds()` computes viewport-relative bounds without mutating live layout,
+ *   `expandable: false` prevents inline hover resizing, and optional `getPartingTargets()` identifies adjacent
+ *   siblings for zero-reflow CSS `translate`.
+ */
 export interface DropZone {
+    /** Dropzone DOM element; for virtual dropzones this is a detached element used as the stable map key. */
     element: HTMLElement;
+    /** Live container element for occlusion, drag-containment, and nested tie-breaking when `element` is detached. */
+    anchorElement?: HTMLElement;
+    /** Dynamic viewport-relative bounds for virtual dropzones that avoid mutating live CSS layout. */
+    getBounds?: () => DOMRect;
+    /** Optional adjacent siblings to gently part with CSS `translate` (zero layout reflow) while hovered. */
+    getPartingTargets?: () => DropZonePartingTargets | null;
     dropInfo?: DropInfo;
     freePlacement?: (dropping: { x: number; y: number; width?: number; height?: number }[]) => {
         dropLocations: { x: number; y: number; width: number; height: number }[];

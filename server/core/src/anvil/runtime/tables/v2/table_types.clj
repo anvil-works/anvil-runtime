@@ -16,6 +16,11 @@
 
 ;; Table type handling
 
+;; Non-link types share their spelling across both formats; link types are translated.
+(def NON-LINK-COLUMN-TYPES #{"string" "number" "bool" "date" "datetime" "media" "simpleObject" "unresolved" "unresolvedArray"})
+(def IN-DB-COLUMN-TYPES (conj NON-LINK-COLUMN-TYPES "liveObject" "liveObjectArray"))
+(def YAML-COLUMN-TYPES (conj NON-LINK-COLUMN-TYPES "link_single" "link_multiple"))
+
 (defn- is-jsonable? [x]
   (cond
     (instance? SerialisableForRpc x) false

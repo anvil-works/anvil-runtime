@@ -17,6 +17,7 @@ import {
     pyList,
     pyNone,
     pyObject,
+    pySetAttr,
     pyStr,
     pySuper,
     pyType,
@@ -45,13 +46,16 @@ import {
     getModule,
     importFrom,
     initNativeSubclass,
+    iterKws,
     kwsToObj,
     objToKws,
     reportError,
     s_add_component,
+    s_clear,
     s_hide,
     s_init_subclass,
     s_layout,
+    s_refresh_data_bindings,
     s_remove_from_parent,
     s_show,
     s_slots,
@@ -454,10 +458,187 @@ export interface WithLayout extends Component {
         pyLayout?: Component | null;
         _pyLayout?: Component | null;
         _withLayoutSubclass?: LayoutSubclassHooks;
+        reuseCandidates?: LayoutReuseCandidates;
     };
+    $getLayout(this: WithLayout): Component | pyObject | Suspension;
     $associateLayout(this: WithLayout, layout: Component): pyObject | Suspension;
     $setupPageState(this: WithLayout): void;
     $requireLayout(this: WithLayout, fn: (layout: Component) => any): any;
+}
+
+type LayoutSpec = LayoutSubclassHooks["layout"];
+type WithDeclaredLayout = WithLayout & {
+    _withLayout: WithLayout["_withLayout"] & { _withLayoutSubclass: LayoutSubclassHooks };
+};
+type LayoutComponent = Component & { anvil$customPropsDefaults: Record<string, unknown> };
+type PySlots = pyDict<pyStr, Slot>;
+
+function hasDeclaredLayout(form: Component | null | undefined): form is WithDeclaredLayout {
+    return form != null && "_withLayout" in form && form._withLayout._withLayoutSubclass !== undefined;
+}
+
+function layoutsAreCompatible(a: LayoutSpec, b: LayoutSpec): boolean {
+    if (a.type !== b.type) {
+        return false;
+    }
+    switch (a.type) {
+        case "form":
+            return (
+                b.type === "form" &&
+                a.parsedFormSpec.packageQualifiedFormName === b.parsedFormSpec.packageQualifiedFormName
+            );
+        case "builtin":
+            return b.type === "builtin" && a.name === b.name;
+        case "constructor":
+            return b.type === "constructor" && a.constructor === b.constructor;
+    }
+}
+
+// Navigation can give the outgoing page's layouts to the incoming page instead of constructing
+// new ones. We reuse as much as we can: if PageA -> SectionA -> Shell is replaced by
+// PageB -> SectionB -> Shell, we have to construct a new SectionB, but we can reuse the Shell.
+//
+// How we do this: open_form() calls createLayoutReuse(), which builds a list of the outgoing
+// WithLayouts whose layouts might be reused. We then give these candidates to the incoming form
+// (if it's an instance of a WithLayout subclass). WithLayout.$getLayout() lazily consults this
+// list and reuses the first compatible layout it finds. Only if it can't does it construct a
+// brand new layout, and then it offers the same candidates to that new layout.
+//
+// So PageB finds no matching candidate, creates its own SectionB, and gives it the candidates.
+// SectionB, however, finds that there is already a layout of type Shell to reuse, and does so.
+//
+// A form that already has a layout when the candidates arrive (because application code
+// assigned one, or a hide handler read it) keeps that layout.
+interface LayoutReuseCandidates {
+    // Outgoing forms that own a layout, from the page outward: [PageA, SectionA] above.
+    // Moving a layout needs its old owner's kwargs and onDissociate callback. Emptied once a
+    // layout is taken or navigation finishes, so a stale offer constructs a new layout instead.
+    owners: WithDeclaredLayout[];
+    layoutTaken: boolean;
+}
+
+function offerReuseCandidates(form: Component, candidates: LayoutReuseCandidates): boolean {
+    if (!candidates.owners.length || !hasDeclaredLayout(form) || form._withLayout.pyLayout) {
+        return false;
+    }
+    form._withLayout.reuseCandidates = candidates;
+    return true;
+}
+
+// Find a form (from the list of candidates) whose layout this incoming form can reuse.
+function findReusableLayoutOwner(form: WithDeclaredLayout, { owners }: LayoutReuseCandidates) {
+    // Owners run from the page outward, so the innermost compatible layout wins.
+    return owners.find((owner) =>
+        layoutsAreCompatible(form._withLayout._withLayoutSubclass.layout, owner._withLayout._withLayoutSubclass.layout)
+    );
+}
+
+export function createLayoutReuse(incoming: Component, outgoing: Component | null) {
+    if (!hasDeclaredLayout(incoming) || incoming._withLayout.pyLayout) return null;
+    const owners: WithDeclaredLayout[] = [];
+    for (
+        let owner = outgoing;
+        hasDeclaredLayout(owner) && owner._withLayout.pyLayout;
+        owner = owner._withLayout.pyLayout
+    ) {
+        owners.push(owner);
+    }
+    if (!owners.length) return null;
+    const candidates: LayoutReuseCandidates = { owners, layoutTaken: false };
+    return {
+        // Returns false if anything has already set up a layout for the incoming form.
+        offerToIncoming() {
+            return offerReuseCandidates(incoming, candidates);
+        },
+        // Whether an incoming form reused an outgoing layout during this navigation.
+        get layoutTaken() {
+            return candidates.layoutTaken;
+        },
+        // Expire any remaining offers so later .layout reads construct fresh layouts.
+        dispose() {
+            candidates.owners.length = 0;
+        },
+    };
+}
+
+function reuseLayout(newForm: WithLayout, oldForm: WithDeclaredLayout) {
+    const newWithLayout = newForm._withLayout;
+    const oldWithLayout = oldForm._withLayout;
+    // Remove the layout from the old form, clear its slots, reset its properties, and give it to the new form.
+    const pyLayout = oldWithLayout.pyLayout! as LayoutComponent;
+    oldWithLayout.pyLayout = undefined;
+    const slots = pyLayout.tp$getattr<PySlots>(s_slots);
+
+    return chainOrSuspend(
+        null,
+        // Clear the layout's slots
+        ...slots.$items().map(([, slot]) => () => {
+            const clear = slot.tp$getattr<pyCallable>(s_clear);
+            return pyCallOrSuspend(clear, []);
+        }),
+
+        // Set properties of the layout from the new form's kwargs, clearing any that were set by the old form.
+        ...(function* () {
+            const { kwargs } = newWithLayout;
+            const oldFormKwargs = kwsToObj(oldWithLayout.kwargs);
+            for (const [k, v] of iterKws(kwargs)) {
+                yield () => pySetAttr(pyLayout, new pyStr(k), v, true);
+                delete oldFormKwargs[k];
+            }
+            // Any remaining oldFormKwargs indicate properties that should be reset to their default value
+            for (const k of Object.keys(oldFormKwargs)) {
+                yield () => pySetAttr(pyLayout, new pyStr(k), toPy(pyLayout.anvil$customPropsDefaults[k]), true);
+            }
+        })(),
+
+        // now that the properties have been set, refresh data bindings
+        () => pyLayout.tp$getattr(s_refresh_data_bindings, true),
+        (rdbMethod) => rdbMethod && pyCallOrSuspend(rdbMethod),
+
+        // Dissociate from the old form
+        () => oldWithLayout.onDissociate?.(pyLayout, oldForm) ?? pyNone,
+
+        // Associate with the new form
+        () => newForm.$associateLayout(pyLayout),
+        () => newForm._withLayout.pyLayout!
+    );
+}
+
+function constructLayout(form: WithDeclaredLayout, candidates?: LayoutReuseCandidates) {
+    const { kwargs, _withLayoutSubclass } = form._withLayout;
+    const layoutSpec = _withLayoutSubclass.layout;
+
+    return tryCatchOrSuspend(
+        () =>
+            chainOrSuspend(
+                layoutSpec.type === "form"
+                    ? getNamedFormInstantiator(layoutSpec.parsedFormSpec, form)
+                    : layoutSpec.type === "builtin"
+                      ? getAnvilComponentInstantiator({ fromYaml: false, requestingComponent: form }, layoutSpec.name)
+                      : (kws?: Kws) => pyCallOrSuspend(layoutSpec.constructor, [], kws),
+                (instantiate) => instantiate(kwargs) as Component,
+                (layout) => {
+                    // Our newly constructed layout might itself have a layout. If we have reusable layouts,
+                    // offer them to it now: the association callback might read its .layout, and we want
+                    // that read to reuse an outgoing layout if possible.
+                    if (candidates) offerReuseCandidates(layout, candidates);
+                    return form.$associateLayout(layout);
+                },
+                () => form._withLayout.pyLayout!
+            ),
+        (e) => {
+            // See #5358 - Attribute Errors thrown when instantiating a layout are not likely to propagate
+            // to the user, so we wrap it in an Exception and re-throw.
+            if (e instanceof pyAttributeError) {
+                const wrapE = new pyException(
+                    `Failed to instantiate layout for ${objectRepr(form)}: got ${objectRepr(e)}`
+                );
+                wrapE.traceback = e.traceback;
+                e = wrapE;
+            }
+            throw e;
+        }
+    );
 }
 
 export const WithLayout: WithLayoutConstructor = Sk.abstr.buildNativeClass("anvil.WithLayout", {
@@ -529,6 +710,34 @@ export const WithLayout: WithLayoutConstructor = Sk.abstr.buildNativeClass("anvi
                 () => raiseEventOrSuspend(layout, s_x_anvil_associated_with_form, ["form", this]),
                 () => pyNone
             );
+        },
+        $getLayout() {
+            // Consume the offer before any callback can run, so a reentrant read can't start a second transfer.
+            const candidates = this._withLayout.reuseCandidates;
+            delete this._withLayout.reuseCandidates;
+            const { pyLayout } = this._withLayout;
+            if (pyLayout) {
+                return pyLayout;
+            }
+            if (!hasDeclaredLayout(this)) {
+                return pyNone;
+            }
+            if (candidates) {
+                const oldOwner = findReusableLayoutOwner(this, candidates);
+                if (oldOwner) {
+                    // Outgoing forms up to oldOwner cache the outermost layout's DOM node, which is moving.
+                    // Clear them so reopening the old page rebuilds its DOM.
+                    for (const owner of candidates.owners) {
+                        owner._withLayout.domElement = null;
+                        if (owner === oldOwner) break;
+                    }
+                    // The reused layout keeps its outer layouts, so nothing is left for other forms to reuse.
+                    candidates.owners.length = 0;
+                    candidates.layoutTaken = true;
+                    return reuseLayout(this, oldOwner);
+                }
+            }
+            return constructLayout(this, candidates);
         },
         $requireLayout(fn) {
             return chainOrSuspend(Sk.abstr.gattr<Component>(this, s_layout, true), (pyLayout) => {
@@ -634,48 +843,7 @@ export const WithLayout: WithLayoutConstructor = Sk.abstr.buildNativeClass("anvi
     getsets: {
         layout: {
             $get() {
-                const { pyLayout, kwargs, _withLayoutSubclass } = this._withLayout;
-                if (pyLayout) {
-                    return pyLayout;
-                }
-
-                // First touch! Time to create.
-
-                if (!_withLayoutSubclass) {
-                    return pyNone;
-                }
-                const l = _withLayoutSubclass.layout;
-
-                const t = l.type;
-
-                return tryCatchOrSuspend(
-                    () =>
-                        chainOrSuspend(
-                            l.type === "form"
-                                ? getNamedFormInstantiator(l.parsedFormSpec, this)
-                                : l.type === "builtin"
-                                  ? getAnvilComponentInstantiator(
-                                        { fromYaml: false, requestingComponent: this },
-                                        l.name
-                                    )
-                                  : (kws?: Kws) => pyCallOrSuspend(l.constructor, [], kws),
-                            (instantiate) => instantiate(kwargs) as Component,
-                            (pyL) => this.$associateLayout(pyL),
-                            () => this._withLayout.pyLayout!
-                        ),
-                    (e) => {
-                        // See #5358 - Attribute Errors thrown when instantiating a layout are not likely to propagate
-                        // to the user, so we wrap it in an Exception and re-throw.
-                        if (e instanceof pyAttributeError) {
-                            const wrapE = new pyException(
-                                `Failed to instantiate layout for ${objectRepr(this)}: got ${objectRepr(e)}`
-                            );
-                            wrapE.traceback = e.traceback;
-                            e = wrapE;
-                        }
-                        throw e;
-                    }
-                );
+                return this.$getLayout();
             },
             $set(newLayout) {
                 const { pyLayout } = this._withLayout;
@@ -694,6 +862,7 @@ export const WithLayout: WithLayoutConstructor = Sk.abstr.buildNativeClass("anvi
                         )} object.`
                     );
                 }
+                delete this._withLayout.reuseCandidates;
                 return this.$associateLayout(newLayout as Component);
             },
         },

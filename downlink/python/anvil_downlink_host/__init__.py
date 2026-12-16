@@ -71,6 +71,9 @@ def truncate_oversize_output(json_data):
 
 launch_worker = None
 launch_pdf_worker = None
+launch_browser = None
+browsers_running = None
+drain_browsers = None
 retire_cached_worker = lambda w: None
 
 connection = None
@@ -82,7 +85,7 @@ draining_start_time = None
 
 
 def is_idle():
-    return len(workers_by_id) == 0
+    return len(workers_by_id) == 0 and (browsers_running is None or browsers_running() == 0)
 
 
 def maybe_quit_if_draining_and_done():
@@ -274,7 +277,7 @@ class Connection(WebSocketClient):
             elif type in ["CALL", "LAUNCH_BACKGROUND", "LAUNCH_REPL"]:
 
                 if "app" not in data:
-                    cached_app = app_cache.get((data["app-id"], data["app-version"]))
+                    cached_app = app_cache.get((data.get("app-id"), data.get("app-version")))
                     if cached_app is not None:
                         #print("Filling out app from cache for %s" % ((data["app-id"], data["app-version"]),))
                         data["app"] = cached_app
@@ -289,6 +292,11 @@ class Connection(WebSocketClient):
                             launch_pdf_worker(data)
                         else:
                             self.send_with_header({"id": id, "error": {"type": "anvil.server.RuntimeUnavailableError", "message": "PDF Rendering unavailable"}})
+                    elif data.get("command", None) == "anvil.private.browser.launch":
+                        if launch_browser:
+                            launch_browser(data)
+                        else:
+                            self.send_with_header({"id": id, "error": {"type": "anvil.server.RuntimeUnavailableError", "message": "Playwright host unavailable"}})
                     else:
                         launch_worker(data)
 
@@ -619,9 +627,20 @@ def init_pdf_worker():
         pdf_renderer.init()
         launch_pdf_worker = pdf_renderer.launch
 
+def init_playwright_host():
+    global launch_browser, browsers_running, drain_browsers
+    # Only exists in the platform's copy of the downlink host (platform/downlink/python)
+    from . import playwright_host
+    # While we're draining, we exit once the last browser stops
+    playwright_host.init(on_browser_stopped=maybe_quit_if_draining_and_done)
+    launch_browser = playwright_host.launch_browser
+    browsers_running = playwright_host.browsers_running
+    drain_browsers = playwright_host.drain
 
 if RUNTIME_ID == "pdf-renderer":
     init_pdf_worker()
+elif RUNTIME_ID == "playwright":
+    init_playwright_host()
 elif RUNTIME_ID.endswith('-sandbox') and not os.getenv("FAKE_SANDBOX"):
     from . import pypy_sandbox
     launch_worker = pypy_sandbox.launch
@@ -645,7 +664,11 @@ def signal_drain(_signum=None, _frame=None):
         print("Draining downlink. %s call(s) remaining:" % len(workers_by_id))
         print(list(workers_by_id.keys()))
         draining_start_time = time.time()
-        maybe_quit_if_draining_and_done()
+        if drain_browsers:
+            drain_browsers()
+    if browsers_running:
+        print("%s browser(s) remaining" % browsers_running())
+    maybe_quit_if_draining_and_done()
 
 
 def signal_interrupt(_signum=None, _frame=None):

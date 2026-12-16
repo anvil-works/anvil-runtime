@@ -1316,8 +1316,7 @@ describe("parseContainerForm", () => {
     });
 
     it("serializes components when no dropzones exist in HTML", () => {
-        // This test verifies that components in the components array are properly serialized
-        // even when no <anvil-dropzone> elements exist in the HTML (they get appended to the HTML)
+        // Components without a matching <anvil-dropzone> nest inside a single container root.
         const parsed: ParsedFormYaml = {
             container: {
                 type: "HtmlComponent",
@@ -1345,14 +1344,14 @@ describe("parseContainerForm", () => {
         };
 
         const serialized = serializeFormContainer(parsed);
-        // Components should be appended to the HTML since there's no <anvil-dropzone> in the HTML
+        // Components should be nested inside the single container root since there's no <anvil-dropzone> in the HTML
         expect(normalizeMultiline(serialized)).toBe(
             normalizeMultiline(`<div class="content">
     <h1>Welcome</h1>
     <p>Some content here.</p>
-</div>
-<anvil-component type="Button" name="action_button" prop:text="Click me"></anvil-component>
-<anvil-component type="Label" name="status_label" prop:text="Status"></anvil-component>`)
+    <anvil-component type="Button" name="action_button" prop:text="Click me"></anvil-component>
+    <anvil-component type="Label" name="status_label" prop:text="Status"></anvil-component>
+</div>`)
         );
     });
 });

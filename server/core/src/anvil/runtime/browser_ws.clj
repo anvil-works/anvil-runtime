@@ -23,26 +23,50 @@
 (defonce on-client-disconnect (fn [connection] nil))
 (defonce share-server-logs-with-client? (fn [environment app-session] false))
 (defonce reload-environment! (fn [env-atom] nil))
+(defonce on-client-test-event! (fn [request data respond!] (respond! {:error "Client test events are not supported"})))
 
-(def set-browser-ws-hooks! (util/hook-setter [on-client-connect on-client-disconnect share-server-logs-with-client? reload-environment!]))
+(def set-browser-ws-hooks! (util/hook-setter [on-client-connect on-client-disconnect share-server-logs-with-client? reload-environment! on-client-test-event!]))
+
+(defn revoked-client-test-session?
+  "Whether `app-session` belonged to a client test run whose authorization has been revoked or expired."
+  [app-session]
+  (let [s (when app-session @app-session)
+        expires-at (:client-test-expires-at s)]
+    (boolean (and (:client-test-run-id s)
+                  (or (not (:client-test-authorized? s))
+                      (and (number? expires-at)
+                           (> (System/currentTimeMillis) expires-at)))))))
+
+(defn authorize-browser-call
+  "Validates a browser CALL against `environment` and `app-session`.
+   Rejects all calls on revoked client-test sessions.
+   Returns {:error ...} when unauthorized, or {:origin ... :call-stack ...} for dispatch."
+  [_environment app-session data]
+  (if (revoked-client-test-session? app-session)
+    {:error {:type    "anvil.server.SessionExpiredError"
+             :message "Client test run has ended"
+             :trace   [["<rpc>", 0]]}}
+    {:origin     :client
+     :call-stack (list {:type :browser, :protocol-version (:v data)})}))
 
 (defonce connected-client-count (atom 0))
 
 (defn process-log-data [data {:keys [app-session] :as request}]
-  (try
-    (sessions/resolve-ambiguous-client-type! app-session "browser") ;; Just in case this is a replacement session that hasn't been logged yet.
-    (cond
-      (:error data)
-      (do (metrics/inc! :api/runtime-errors-total)
-          (app-log/record-event! app-session nil "client_err" (str (:type (:error data)) ": " (:message (:error data))) (:error data)))
+  (when-not (revoked-client-test-session? app-session)
+    (try
+      (sessions/resolve-ambiguous-client-type! app-session "browser") ;; Just in case this is a replacement session that hasn't been logged yet.
+      (cond
+        (:error data)
+        (do (metrics/inc! :api/runtime-errors-total)
+            (app-log/record-event! app-session nil "client_err" (str (:type (:error data)) ": " (:message (:error data))) (:error data)))
 
-      (:warning data)
-      (app-log/record-event! app-session nil "client_warning" nil (:warning data))
+        (:warning data)
+        (app-log/record-event! app-session nil "client_warning" nil (:warning data))
 
-      :else
-      (app-log/record-event! app-session nil "client_print" (:print data) nil))
-    (catch Exception e
-      (log/error e))))
+        :else
+        (app-log/record-event! app-session nil "client_print" (:print data) nil))
+      (catch Exception e
+        (log/error e)))))
 
 (defn get-session-liveobject-secret [app-session]
   (-> (swap! app-session
@@ -119,14 +143,16 @@
                             (do
                               (when (:reload_env data)
                                 (reload-environment! environment))
-                              (let [request-template {:app           app-yaml
+                              (let [{call-error :error call-origin :origin call-stack :call-stack}
+                                    (authorize-browser-call @environment app-session data)
+                                    request-template {:app           app-yaml
                                                       :app-id        app-id
                                                       :environment   @environment
                                                       :app-origin    app-origin
-                                                      :origin        :client
+                                                      :origin        call-origin
                                                       :session-state app-session
                                                       :use-quota?    true
-                                                      :call-stack    (list {:type :browser, :protocol-version (:v data)})
+                                                      :call-stack    call-stack
                                                       :step-in       (:stepIn data)
                                                       :paused        (:paused data)}
                                     func (or (:command data) (:method (:liveObjectCall data)))
@@ -158,41 +184,50 @@
                                                                                           :start-time (System/currentTimeMillis)})
                                 (log/trace "Calling with replacement session?" (:anvil.runtime/replacement-session @app-session))
                                 (try+
-                                 (if (= (:command data) "anvil.private.reset_session")
+                                 (cond
+                                   call-error
+                                   (responder {:error call-error} true)
+
+                                   (= (:command data) "anvil.private.reset_session")
                                    (do
                                      (swap! app-session assoc :anvil.runtime/replacement-session false)
-                                     (reload-anvil-cookies! app-session request)
+                                     ;; Keep client-test sessions isolated from host browser cookies.
+                                     (when-not (:client-test-run-id @app-session)
+                                       (reload-anvil-cookies! app-session request))
                                      (sessions/resolve-ambiguous-client-type! app-session "browser")
                                      (sessions/ensure-logged! app-session)
                                      (sessions/persist! app-session)
                                      (rpc-util/invalidate-client-objects-without-notify! app-session)
                                      (responder {:response (sessions/url-token app-session)}
                                                 true))
-                                   (if (and (:anvil.runtime/replacement-session @app-session)
-                                            (not (.startsWith (str (:command data)) "anvil.record_schema.get/")))
-                                     (do
-                                        ;; Set the session type here, just in case something (like a log event) causes the replacement session to be logged.
-                                       (sessions/resolve-ambiguous-client-type! app-session "browser")
-                                       (responder {:error {:type    "anvil.server.SessionExpiredError"
-                                                           :message "Session expired"
-                                                           :trace   [["<rpc>", 0]]}}
-                                                  true))
-                                     (let [[deserialised-data live-object] (try+
-                                                                            (let [deserialised-data (serialisation/deserialise ds data)
-                                                                                  live-object (serialisation/loadLiveObject ds (:liveObjectCall deserialised-data))]
-                                                                              [deserialised-data live-object])
-                                                                            (catch :anvil/invalid-mac e
-                                                                              (responder {:error {:type    "anvil.server.InvalidObjectError"
-                                                                                                  :message "Error processing object from expired session"
-                                                                                                  :trace   [["<rpc>", 0]]}}
-                                                                                         true)))]
-                                        ;; this does the server call
-                                       (dispatcher/dispatch! (assoc request-template
-                                                                    :vt_global (:vt_global deserialised-data)
-                                                                    :call (assoc (select-keys deserialised-data [:args :kwargs])
-                                                                                 :func func
-                                                                                 :live-object live-object))
-                                                             return-path))))
+
+                                   (and (:anvil.runtime/replacement-session @app-session)
+                                        (not (.startsWith (str (:command data)) "anvil.record_schema.get/")))
+                                   (do
+                                      ;; Set the session type here, just in case something (like a log event) causes the replacement session to be logged.
+                                     (sessions/resolve-ambiguous-client-type! app-session "browser")
+                                     (responder {:error {:type    "anvil.server.SessionExpiredError"
+                                                         :message "Session expired"
+                                                         :trace   [["<rpc>", 0]]}}
+                                                true))
+
+                                   :else
+                                   (let [[deserialised-data live-object] (try+
+                                                                          (let [deserialised-data (serialisation/deserialise ds data)
+                                                                                live-object (serialisation/loadLiveObject ds (:liveObjectCall deserialised-data))]
+                                                                            [deserialised-data live-object])
+                                                                          (catch :anvil/invalid-mac e
+                                                                            (responder {:error {:type    "anvil.server.InvalidObjectError"
+                                                                                                :message "Error processing object from expired session"
+                                                                                                :trace   [["<rpc>", 0]]}}
+                                                                                       true)))]
+                                      ;; this does the server call
+                                     (dispatcher/dispatch! (assoc request-template
+                                                                  :vt_global (:vt_global deserialised-data)
+                                                                  :call (assoc (select-keys deserialised-data [:args :kwargs])
+                                                                               :func func
+                                                                               :live-object live-object))
+                                                           return-path)))
 
                                   ;; Don't catch :anvil/server-error here, as dispatch functions should do that themselves
                                   ;; and respond appropriately.
@@ -204,6 +239,15 @@
 
                             (= type "LOG")
                             (process-log-data data request)
+
+                            (= type "CLIENT_TEST_EVENT")
+                            (let [request-id (:id data)]
+                              (on-client-test-event! (assoc request :environment @environment)
+                                                     data
+                                                     (fn [resp]
+                                                       (serialisation/serialise-to-websocket!
+                                                         (assoc resp :type "CLIENT_TEST_EVENT_ACK" :id request-id)
+                                                         channel true (get-session-liveobject-secret)))))
 
                             :else
                             (do

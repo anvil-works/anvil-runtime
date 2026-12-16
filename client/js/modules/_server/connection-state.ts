@@ -3,7 +3,8 @@
 // been missed.
 //
 //   "connected"     - the websocket is open
-//   "lost"          - the websocket closed or errored (it will reopen lazily on the next call)
+//   "lost"          - the connection was lost (idle keepalive failures reconnect immediately;
+//                     otherwise it will reopen lazily on the next call)
 //   "none"          - we are using HTTP transport; there is no push channel at all
 //   "session-reset" - the app session was reset/replaced, so anything watched under the old
 //                     session stops streaming

@@ -39,4 +39,7 @@ server_config_properties:
   - name: user_table
     type: number
     description: The ID of the table in which users are stored
+  - name: audit_logging
+    type: boolean
+    description: Record authentication events in the App Logs
 

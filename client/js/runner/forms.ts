@@ -64,16 +64,17 @@ import {
     type FormYaml,
     hooks,
 } from "./data";
-import { BindingError, CustomAnvilError, isCustomAnvilError } from "./error-handling";
 import {
     getAnvilComponentClass,
     getFormClassObject,
     maybeParseCustomComponentSpecForInstantiation,
 } from "./instantiation";
 import {
+    type BindingError,
     PyModMap,
     anvilMod,
     funcFastCall,
+    getAnvilErrorInfo,
     jsObjToKws,
     kwsToObj,
     objToKws,
@@ -87,6 +88,7 @@ import {
     s_raise_event,
     s_refreshing_data_bindings,
     s_remove_event_handler,
+    withAnvilErrorInfo,
 } from "./py-util";
 import { Slot, WithLayout } from "./python-objects";
 
@@ -463,6 +465,7 @@ const setupDataBindingWritebackListeners = (pyForm: FormTemplate, dataBindings: 
 const refreshDataBindings = (yaml: FormYaml, self: Component, dataBindings: DataBindings): Suspension | pyNoneType => {
     const chained: (() => pyObject | void | Suspension)[] = [];
     const bindingErrors: BindingError[] = [];
+    let firstBindingException: pyBaseException | undefined;
     for (const [componentName, bindings] of Object.entries(dataBindings)) {
         let pyComponent: Component;
         if (componentName) {
@@ -499,17 +502,13 @@ const refreshDataBindings = (yaml: FormYaml, self: Component, dataBindings: Data
                     throw e;
                 }
                 e.traceback.pop();
+                firstBindingException ??= e;
                 // This error could contain multiple other binding errors (eg from interior forms) - flatten the list.
-                if (isCustomAnvilError(e) && e._anvil.errorObj.bindingErrors) {
-                    bindingErrors.push(...e._anvil.errorObj.bindingErrors);
-                    // Special case: Preserve the exception object itself in case it's the only one
-                    // and we need to re-throw it
-                    if (bindingErrors.length === 1) {
-                        bindingErrors[0].exception = e;
-                    }
+                const nestedBindingErrors = getAnvilErrorInfo(e)?.bindingErrors;
+                if (nestedBindingErrors) {
+                    bindingErrors.push(...nestedBindingErrors);
                 } else {
                     bindingErrors.push({
-                        exception: e,
                         traceback: e.traceback,
                         message: e.args.v[0].toString(),
                         formName: yaml.class_name,
@@ -529,35 +528,15 @@ const refreshDataBindings = (yaml: FormYaml, self: Component, dataBindings: Data
     }
 
     chained.push(() => {
-        // If there's only one error, we throw the original exception object (so it has the right type etc).
-        // If there were multiple errors, we throw a generic Exception saying "5 errors in this data binding".
         if (bindingErrors.length === 1) {
-            // because we support deletion of the exception we have to make this optional
-            // assert that .exception exists here
-            const err = bindingErrors[0].exception!;
-            if (!err._anvil) {
-                err._anvil = { errorObj: { type: err.tp$name } };
-            } else if (!err._anvil.errorObj) {
-                err._anvil.errorObj = { type: err.tp$name };
-            }
-            err._anvil.errorObj.bindingErrors = bindingErrors;
-            delete bindingErrors[0].exception;
-
-            throw err;
+            // A single binding error keeps the original exception available to Python.
+            const error = firstBindingException!;
+            throw withAnvilErrorInfo(error, { ...getAnvilErrorInfo(error), bindingErrors });
         } else if (bindingErrors.length > 0) {
-            const err = new Sk.builtin.RuntimeError(
-                `Data Binding update failed with ${bindingErrors.length} error${bindingErrors.length > 1 ? "s" : ""}`
+            throw withAnvilErrorInfo(
+                new Sk.builtin.RuntimeError(`Data Binding update failed with ${bindingErrors.length} errors`),
+                { type: "Exception", bindingErrors }
             );
-            (err as CustomAnvilError)._anvil = {
-                errorObj: {
-                    type: "Exception",
-                    bindingErrors: bindingErrors,
-                },
-            };
-            for (const e of bindingErrors) {
-                delete e.exception;
-            }
-            throw err;
         }
     });
 

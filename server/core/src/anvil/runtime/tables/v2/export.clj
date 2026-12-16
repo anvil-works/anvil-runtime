@@ -65,11 +65,12 @@
         (doseq [[idx val] (indexed query-args)]
           (jdbc/set-parameter val stmt (+ idx 2 n-cols)))
         (cond->> (lazy-seq (jdbc/result-set-seq (.executeQuery stmt)))
-                 (and include-media? (not-empty media-cols))
+                 (not-empty media-cols)
                  (map (fn [row]
                         (reduce (fn [row [idx [col-id-kw _]]]
                                   (if-let [{:keys [content_type name]} (get-in row [:data col-id-kw])]
-                                    (assoc-in row [:data col-id-kw] (types/->BlobMedia content_type (get row (keyword (str "bytes_" idx))) name))
+                                    (assoc-in row [:data col-id-kw] (when include-media?
+                                                                      (types/->BlobMedia content_type (get row (keyword (str "bytes_" idx))) name)))
                                     row))
                                 row media-cols)))))
 
@@ -80,11 +81,12 @@
         (doseq [[idx val] (indexed query-args)]
           (jdbc/set-parameter val stmt (+ idx 2)))
         (cond->> (lazy-seq (jdbc/result-set-seq (.executeQuery stmt)))
-                 (and include-media? (not-empty media-cols))
+                 (not-empty media-cols)
                  (map (fn [row]
                         (reduce (fn [row [idx [col-id-kw _]]]
                                   (if (get-in row [:data col-id-kw])
-                                    (assoc-in row [:data col-id-kw] (load-combined-blob-media {:connection db-c} table-record col-id-kw (:data row)))
+                                    (assoc-in row [:data col-id-kw] (when include-media?
+                                                                      (load-combined-blob-media {:connection db-c} table-record col-id-kw (:data row))))
                                     row))
                                 row media-cols))))))))
 

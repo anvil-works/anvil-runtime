@@ -4,7 +4,6 @@ import {
     pyAttributeError,
     pyCallOrSuspend,
     pyCallable,
-    pyDict,
     pyFalse,
     pyFunc,
     pyImport,
@@ -12,40 +11,15 @@ import {
     pyNone,
     pyObject,
     pyRuntimeError,
-    pySetAttr,
     pyStr,
     pyTypeError,
-    toPy,
 } from "@Sk";
 import { Component, notifyComponentMounted, notifyComponentUnmounted } from "@runtime/components/Component";
 import { validateChild } from "@runtime/components/Container";
 import { hooks, topLevelForms } from "@runtime/runner/data";
-import {
-    funcFastCall,
-    iterKws,
-    kwsToObj,
-    pyTryFinally,
-    s_clear,
-    s_refresh_data_bindings,
-    s_slots,
-} from "@runtime/runner/py-util";
-import type { Slot, WithLayout } from "@runtime/runner/python-objects";
+import { funcFastCall, pyTryFinally } from "@runtime/runner/py-util";
+import { createLayoutReuse } from "@runtime/runner/python-objects";
 import { warn } from "@runtime/runner/warnings";
-
-type WithLayoutSubclass = NonNullable<WithLayout["_withLayout"]["_withLayoutSubclass"]>;
-type OpenableFormWithLayout = WithLayout & {
-    _withLayout: WithLayout["_withLayout"] & { _withLayoutSubclass: WithLayoutSubclass };
-};
-type LayoutComponent = Component & { anvil$customPropsDefaults: Record<string, unknown> };
-type PySlots = pyDict<pyStr, Slot>;
-
-function hasLayout(form: Component | null | undefined): form is WithLayout {
-    return form != null && "_withLayout" in form;
-}
-
-function hasLayoutSubclass(form: Component | null | undefined): form is OpenableFormWithLayout {
-    return hasLayout(form) && form._withLayout._withLayoutSubclass !== undefined;
-}
 
 function isComponent(value: unknown): value is Component {
     return value != null && typeof value === "object" && "anvil$hooks" in value;
@@ -69,22 +43,6 @@ export function createOpenFormFunctions() {
         }
     }
 
-    const layoutsAreCompatible = (a: OpenableFormWithLayout, b: OpenableFormWithLayout) => {
-        const aLayout = a._withLayout._withLayoutSubclass.layout,
-            bLayout = b._withLayout._withLayoutSubclass.layout;
-        console.log("Checking layout compatibility between", aLayout, "and", bLayout);
-        if (aLayout.type !== bLayout.type) {
-            return false;
-        } else if (aLayout.type === "form" && bLayout.type === "form") {
-            return bLayout.parsedFormSpec.packageQualifiedFormName === aLayout.parsedFormSpec.packageQualifiedFormName;
-        } else if (aLayout.type === "builtin" && bLayout.type === "builtin") {
-            return bLayout.name === aLayout.name;
-        } else if (aLayout.type === "constructor" && bLayout.type === "constructor") {
-            return bLayout.constructor === aLayout.constructor;
-        }
-        return false;
-    };
-
     function assertOpenFormIsComponent(pyForm: pyObject): asserts pyForm is Component {
         if (!isComponent(pyForm)) {
             throw new pyTypeError(
@@ -102,12 +60,13 @@ export function createOpenFormFunctions() {
         }
 
         const oldForm = topLevelForms.openForm;
-        const canReuseLayout =
-            hasLayoutSubclass(pyForm) &&
-            !pyForm._withLayout.pyLayout &&
-            hasLayoutSubclass(oldForm) &&
-            layoutsAreCompatible(pyForm, oldForm);
-        if (!canReuseLayout) {
+        // Keep the old DOM attached while the incoming form might reuse outgoing layouts.
+        // Reuse is decided lazily as setupDom() reads each .layout, so even an unrelated
+        // incoming layout leaves the old page attached until we mount the new root or
+        // fail without reusing anything.
+        const layoutReuse = createLayoutReuse(pyForm, oldForm);
+        let oldDomAttached = Boolean(layoutReuse);
+        if (!layoutReuse) {
             clearPlaceHolder();
         }
 
@@ -121,67 +80,29 @@ export function createOpenFormFunctions() {
                         "Warning: You are likely calling 'open_form()' from inside the hide event of the outgoing form (or from one of its components). This may not be what you want."
                     );
                 }
-                // Re-use layout instances if we can
-                if (!canReuseLayout) {
-                    return pyNone;
-                } else if (pyForm._withLayout.pyLayout) {
-                    // A hide handler in notifyComponentUnmounted() caused the new form's layout to be instantiated, abort!
-                    clearPlaceHolder();
-                    return pyNone;
-                } else {
-                    // OK to reuse!
-                    const newWithLayout = pyForm._withLayout;
-                    const oldWithLayout = oldForm._withLayout;
-                    // We can re-use this instance! Remove from the old form, clear its slots, reset its properties, clear its event bindings, and give it to the new form
-                    const pyLayout = oldWithLayout.pyLayout! as LayoutComponent;
-                    oldWithLayout.pyLayout = undefined;
-                    const slots = pyLayout.tp$getattr<PySlots>(s_slots);
-
-                    return chainOrSuspend(
-                        null,
-                        // Clear the layout's slots
-                        ...slots.$items().map(([k, v]) => () => {
-                            const clear = v.tp$getattr<pyCallable>(s_clear);
-                            return pyCallOrSuspend(clear, []);
-                        }),
-
-                        // Set properties of the layout from the new form's kwargs, clearing any that were set by the old form.
-                        ...(function* () {
-                            const { kwargs } = newWithLayout;
-                            const oldFormKwargs = kwsToObj(oldWithLayout.kwargs);
-                            for (const [k, v] of iterKws(kwargs)) {
-                                yield () => pySetAttr(pyLayout, new pyStr(k), v, true);
-                                delete oldFormKwargs[k];
-                            }
-                            // Any remaining oldFormKwargs indicate properties that should be reset to their default value
-                            for (const k of Object.keys(oldFormKwargs)) {
-                                yield () =>
-                                    pySetAttr(
-                                        pyLayout,
-                                        new pyStr(k),
-                                        toPy(pyLayout.anvil$customPropsDefaults[k]),
-                                        true
-                                    );
-                            }
-                        })(),
-
-                        // now that the properties have been set, refresh data bindings
-                        () => pyLayout.tp$getattr(s_refresh_data_bindings, true),
-                        (rdbMethod) => rdbMethod && pyCallOrSuspend(rdbMethod),
-
-                        // Dissociate from the old form
-                        () => oldWithLayout.onDissociate?.(pyLayout, oldForm) ?? pyNone,
-
-                        // Associate with the new form
-                        () => pyForm.$associateLayout(pyLayout)
-                    );
-                }
+                return pyNone;
             });
         }
 
+        if (layoutReuse) {
+            fns.push(() => {
+                // Offer only after hide, so a hide handler that reads the incoming layout constructs
+                // a new one rather than taking a layout that is still being hidden. If it did,
+                // nothing will be reused: remove the old DOM before that layout's setup can
+                // suspend or fail.
+                if (!layoutReuse.offerToIncoming()) {
+                    clearPlaceHolder();
+                    oldDomAttached = false;
+                }
+                return pyNone;
+            });
+        }
+
+        // The first .layout read during setup takes an offered layout or constructs one.
         fns.push(() => chainOrSuspend(pyForm.anvil$hooks.setupDom(), () => pyNone));
 
         fns.push(() => {
+            layoutReuse?.dispose();
             const domElement = pyForm.anvil$hooks.domElement;
             if (domElement == null) {
                 throw new pyRuntimeError("Form DOM element was not created");
@@ -192,6 +113,7 @@ export function createOpenFormFunctions() {
                 clearPlaceHolder();
                 appPlaceHolder.appendChild(domElement);
             }
+            oldDomAttached = false;
             topLevelForms.openForm = pyForm;
             return notifyComponentMounted(pyForm, true);
         });
@@ -207,7 +129,18 @@ export function createOpenFormFunctions() {
 
         fns.push(() => pyForm);
 
-        return chainOrSuspend(null, ...fns);
+        return pyTryFinally(
+            () => chainOrSuspend(null, ...fns),
+            () => {
+                if (!layoutReuse) return;
+                layoutReuse.dispose();
+                // If navigation failed before mounting the new form and nothing was reused,
+                // clear the hidden outgoing DOM that we kept attached during setup.
+                if (oldDomAttached && !layoutReuse.layoutTaken) {
+                    clearPlaceHolder();
+                }
+            }
+        );
     }
 
     let openFormCall = 0;

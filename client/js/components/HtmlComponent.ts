@@ -48,7 +48,7 @@ import {
     s_x_anvil_dom_node_changed,
     s_x_anvil_page_added,
 } from "../runner/py-util";
-import type { AnvilHookSpec, DropZone, DroppingSpecification } from "./Component";
+import type { AnvilHookSpec, DropZone, DropZonePartingTargets, DroppingSpecification } from "./Component";
 import {
     Component,
     IGNORE_PROPERTY_EXCEPTIONS_KW,
@@ -84,7 +84,6 @@ interface HtmlComponentState {
     yamlHost: FormTemplate | null;
     yamlHostRemovalRegistered: boolean;
     pendingScripts: SanitizedScript[];
-    designerDropZones: Map<string, HTMLElement>;
     componentName?: string;
     _ensureRootElement(): HTMLElement;
     rootElement: HTMLElement;
@@ -154,7 +153,6 @@ const ensureState = (instance: HtmlComponent): HtmlComponentState => {
             yamlHost: null,
             yamlHostRemovalRegistered: false,
             pendingScripts: [],
-            designerDropZones: new Map(),
             componentName: undefined,
             _ensureRootElement() {
                 if (!this._rootElement) {
@@ -359,7 +357,6 @@ const renderHtml = (instance: HtmlComponent) => {
     const previousVisibleNodeParent = previousVisibleNode.parentNode;
 
     clearManagedRootStyling(state, previousVisibleNode);
-    clearDesignerDropZones(state);
 
     removeBoundEventListeners(state);
 
@@ -634,9 +631,8 @@ export const HtmlComponent: HtmlComponentConstructor = buildNativeClass("anvil.H
                 if (!ANVIL_IN_DESIGNER) return [];
                 return designerEnableDropMode(this, dropping, flags);
             },
-            disableDropMode(this: HtmlComponent) {
-                const state = ensureState(this);
-                clearDesignerDropZones(state);
+            disableDropMode() {
+                // Virtual dropzones are never mounted in the live DOM, so no DOM cleanup is needed.
             },
         },
         anvilComponent$registerWithForm(pyForm) {
@@ -818,26 +814,137 @@ initNativeSubclass(HtmlComponent);
 
 // ******************************************************** Designer helpers ********************************************************
 
-const clearDesignerDropZones = (state: HtmlComponentState) => {
-    if (state.designerDropZones.size === 0) {
-        return;
-    }
-    state.designerDropZones.forEach((element) => {
-        if (element.isConnected) {
-            element.remove();
-        }
-    });
-    state.designerDropZones.clear();
-};
+// Phrasing, interactive, void, media, and table-structural elements should not
+// advertise parser-generated dropzones unless they already hold a non-HTML Anvil
+// component or an explicit user-authored <anvil-dropzone>. A denylist is used here
+// so custom elements (e.g. <my-card>) and less common layout containers remain droppable.
+const NON_DROPPABLE_HTML_TAGS = new Set([
+    "a",
+    "abbr",
+    "area",
+    "audio",
+    "b",
+    "bdi",
+    "bdo",
+    "br",
+    "button",
+    "canvas",
+    "cite",
+    "code",
+    "col",
+    "colgroup",
+    "data",
+    "datalist",
+    "dfn",
+    "dt",
+    "em",
+    "embed",
+    "figcaption",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "hr",
+    "i",
+    "iframe",
+    "img",
+    "input",
+    "kbd",
+    "label",
+    "legend",
+    "map",
+    "mark",
+    "meter",
+    "noscript",
+    "object",
+    "optgroup",
+    "option",
+    "output",
+    "p",
+    "picture",
+    "pre",
+    "progress",
+    "q",
+    "rp",
+    "rt",
+    "ruby",
+    "s",
+    "samp",
+    "script",
+    "select",
+    "small",
+    "source",
+    "span",
+    "strong",
+    "style",
+    "sub",
+    "summary",
+    "sup",
+    "svg",
+    "table",
+    "tbody",
+    "template",
+    "textarea",
+    "tfoot",
+    "thead",
+    "time",
+    "tr",
+    "track",
+    "u",
+    "var",
+    "video",
+    "wbr",
+]);
 
-type HtmlComponentDropZoneMarkerShape = "horizontal" | "vertical" | "inline-vertical";
+// Block/landmark/list containers whose implicit default dropzone lives inside
+// the element (used both for empty/leaf promoted containers and to decide whether
+// a single-root active YAML carrier draws its implicit dropzone inside vs below).
+// Keep in sync with `appendable-container-tags` in
+// runtime/html-form-parser/src/anvil/html_form/serializer.cljc.
+const APPENDABLE_CONTAINER_TAGS = new Set([
+    "article",
+    "aside",
+    "blockquote",
+    "dd",
+    "details",
+    "div",
+    "dl",
+    "fieldset",
+    "figure",
+    "footer",
+    "form",
+    "header",
+    "hgroup",
+    "li",
+    "main",
+    "menu",
+    "nav",
+    "ol",
+    "search",
+    "section",
+    "ul",
+]);
+
+const MIN_IMPLICIT_CONTAINER_WIDTH = 32;
+const MIN_VIRTUAL_LINE_LENGTH = 12;
+const SIBLING_OVERLAP_RATIO = 0.25;
+const SIBLING_ADJACENCY_TOLERANCE_PX = 4;
+
 type LayoutNodeFlow = "inline" | "block" | undefined;
 
 interface HtmlComponentDropZoneSizingContext {
     computedStyles: WeakMap<Element, CSSStyleDeclaration>;
-    layoutParents: WeakMap<HTMLElement, HTMLElement | null>;
+    layoutContainers: WeakMap<HTMLElement, HTMLElement | null>;
     layoutFlows: WeakMap<Node, LayoutNodeFlow>;
 }
+
+const createSizingContext = (): HtmlComponentDropZoneSizingContext => ({
+    computedStyles: new WeakMap(),
+    layoutContainers: new WeakMap(),
+    layoutFlows: new WeakMap(),
+});
 
 const displayTokens = (display: string) => new Set(display.split(/\s+/).filter(Boolean));
 
@@ -857,30 +964,6 @@ const isIgnorableLayoutNode = (node: Node | null) =>
     !!node &&
     (node.nodeType === Node.COMMENT_NODE || (node.nodeType === Node.TEXT_NODE && node.textContent?.trim() === ""));
 
-const layoutSibling = (
-    node: Node,
-    direction: "previous" | "next",
-    context?: HtmlComponentDropZoneSizingContext
-): Node | null => {
-    let current: Node | null = node;
-    while (current) {
-        let sibling = direction === "previous" ? current.previousSibling : current.nextSibling;
-        while (sibling && isIgnorableLayoutNode(sibling)) {
-            sibling = direction === "previous" ? sibling.previousSibling : sibling.nextSibling;
-        }
-        if (sibling) {
-            return sibling;
-        }
-
-        const parent: HTMLElement | null = current instanceof Element ? current.parentElement : null;
-        if (!parent || getCachedComputedStyle(parent, context).display !== "contents") {
-            return null;
-        }
-        current = parent;
-    }
-    return null;
-};
-
 const inlineDisplays = new Set(["inline", "inline-block", "inline-flex", "inline-grid", "inline-table", "ruby"]);
 
 const layoutNodeFlow = (node: Node | null, context?: HtmlComponentDropZoneSizingContext): LayoutNodeFlow => {
@@ -891,7 +974,7 @@ const layoutNodeFlow = (node: Node | null, context?: HtmlComponentDropZoneSizing
     let flow: LayoutNodeFlow;
     if (node?.nodeType === Node.TEXT_NODE) {
         flow = node.textContent?.trim() ? "inline" : undefined;
-    } else if (!(node instanceof HTMLElement)) {
+    } else if (!(node instanceof Element)) {
         flow = undefined;
     } else {
         const display = getCachedComputedStyle(node, context).display;
@@ -909,118 +992,329 @@ const layoutNodeFlow = (node: Node | null, context?: HtmlComponentDropZoneSizing
     return flow;
 };
 
-const isInlineFlowMarkerContext = (marker: HTMLElement, context?: HtmlComponentDropZoneSizingContext) => {
-    const siblingFlows = [
-        layoutNodeFlow(layoutSibling(marker, "previous", context), context),
-        layoutNodeFlow(layoutSibling(marker, "next", context), context),
-    ];
+const getEffectiveLayoutContainer = (element: HTMLElement, context?: HtmlComponentDropZoneSizingContext) => {
+    if (context?.layoutContainers.has(element)) {
+        return context.layoutContainers.get(element);
+    }
 
-    return siblingFlows.includes("inline") && !siblingFlows.includes("block");
+    let container: HTMLElement | null = element;
+    while (container && getCachedComputedStyle(container, context).display === "contents") {
+        container = container.parentElement;
+    }
+
+    context?.layoutContainers.set(element, container);
+    return container;
 };
 
-const getHtmlComponentDropZoneMarkerShape = (
-    marker: HTMLElement,
-    style: CSSStyleDeclaration,
+const isOutOfFlowOrHidden = (element: Element, context?: HtmlComponentDropZoneSizingContext) => {
+    const style = getCachedComputedStyle(element, context);
+    return (
+        style.display === "none" ||
+        style.visibility === "hidden" ||
+        style.position === "absolute" ||
+        style.position === "fixed"
+    );
+};
+
+const getVisualNodeRect = (node: Node, context?: HtmlComponentDropZoneSizingContext): DOMRect | null => {
+    if (node instanceof Element) {
+        if (isOutOfFlowOrHidden(node, context)) {
+            return null;
+        }
+        if (getCachedComputedStyle(node, context).display === "contents") {
+            let minLeft = Infinity;
+            let minTop = Infinity;
+            let maxRight = -Infinity;
+            let maxBottom = -Infinity;
+            for (const child of Array.from(node.childNodes)) {
+                const childRect = getVisualNodeRect(child, context);
+                if (childRect) {
+                    minLeft = Math.min(minLeft, childRect.left);
+                    minTop = Math.min(minTop, childRect.top);
+                    maxRight = Math.max(maxRight, childRect.right);
+                    maxBottom = Math.max(maxBottom, childRect.bottom);
+                }
+            }
+            return minLeft < Infinity
+                ? new DOMRect(minLeft, minTop, Math.max(0, maxRight - minLeft), Math.max(0, maxBottom - minTop))
+                : null;
+        }
+        const rect = node.getBoundingClientRect();
+        return rect.width > 0 || rect.height > 0 ? rect : null;
+    }
+    if (node.nodeType === Node.TEXT_NODE && node.textContent?.trim()) {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const rect = range.getBoundingClientRect();
+        return rect.width > 0 || rect.height > 0 ? rect : null;
+    }
+    return null;
+};
+
+const findVisualSibling = (
+    parent: HTMLElement,
+    referenceNode: ChildNode | null,
+    direction: "previous" | "next",
     context?: HtmlComponentDropZoneSizingContext
-): HtmlComponentDropZoneMarkerShape | undefined => {
-    const display = displayTokens(style.display);
-    const isFlex = display.has("flex") || display.has("inline-flex");
-
-    if (isFlex) {
-        const flexDirection = style.flexDirection || "row";
-        if (flexDirection === "row" || flexDirection === "row-reverse") {
-            return "vertical";
-        }
-        if (flexDirection === "column" || flexDirection === "column-reverse") {
-            return "horizontal";
-        }
-    }
-
-    if (
-        (display.size === 1 && (display.has("inline") || display.has("ruby"))) ||
-        isInlineFlowMarkerContext(marker, context)
-    ) {
-        return "inline-vertical";
-    }
-
-    if (display.has("block") || display.has("flow-root") || display.has("list-item")) {
-        return "horizontal";
-    }
-
-    return undefined;
-};
-
-const resetDesignerDropZoneMarkerStyle = (marker: HTMLElement) => {
-    marker.style.width = "";
-    marker.style.minWidth = "";
-    marker.style.height = "";
-    marker.style.minHeight = "";
-    marker.style.flex = "";
-    marker.style.alignSelf = "";
-    marker.style.boxSizing = "";
-    marker.style.display = "";
-    marker.style.verticalAlign = "";
-};
-
-const getEffectiveLayoutParent = (element: HTMLElement, context?: HtmlComponentDropZoneSizingContext) => {
-    if (context?.layoutParents.has(element)) {
-        return context.layoutParents.get(element);
-    }
-
-    let parent = element.parentElement;
-    while (parent && getCachedComputedStyle(parent, context).display === "contents") {
-        parent = parent.parentElement;
-    }
-
-    context?.layoutParents.set(element, parent);
-    return parent;
-};
-
-const elementHeight = (node: Node | null) => (node instanceof HTMLElement ? node.getBoundingClientRect().height : 0);
-
-const fallbackSiblingMarkerHeight = (marker: HTMLElement) => {
-    const heights = [elementHeight(marker.previousElementSibling), elementHeight(marker.nextElementSibling)];
-    return Math.max(...heights, 0);
-};
-
-const sizeDesignerDropZoneMarker = (marker: HTMLElement, context?: HtmlComponentDropZoneSizingContext) => {
-    resetDesignerDropZoneMarkerStyle(marker);
-
-    const layoutParent = getEffectiveLayoutParent(marker, context);
-    if (!layoutParent) {
-        return;
-    }
-
-    const shape = getHtmlComponentDropZoneMarkerShape(marker, getCachedComputedStyle(layoutParent, context), context);
-    if (!shape) {
-        return;
-    }
-
-    marker.style.boxSizing = "border-box";
-
-    if (shape === "vertical" || shape === "inline-vertical") {
-        if (shape === "inline-vertical") {
-            marker.style.display = "inline-block";
-            marker.style.verticalAlign = "middle";
-        }
-        marker.style.width = "0";
-        marker.style.minWidth = "0";
-        marker.style.flex = "0 0 0";
-        marker.style.alignSelf = "stretch";
-
-        if (marker.getBoundingClientRect().height === 0) {
-            const fallbackHeight = fallbackSiblingMarkerHeight(marker);
-            if (fallbackHeight > 0) {
-                marker.style.height = `${fallbackHeight}px`;
+): { node: ChildNode; rect: DOMRect } | null => {
+    let current: ChildNode | null =
+        direction === "previous" ? (referenceNode ? referenceNode.previousSibling : parent.lastChild) : referenceNode;
+    while (current) {
+        if (!isIgnorableLayoutNode(current)) {
+            const rect = getVisualNodeRect(current, context);
+            if (rect) {
+                return { node: current, rect };
             }
         }
-    } else {
-        marker.style.height = "0";
-        marker.style.minHeight = "0";
-        marker.style.width = "100%";
-        marker.style.flex = "0 0 0";
-        marker.style.alignSelf = "stretch";
+        current = direction === "previous" ? current.previousSibling : current.nextSibling;
     }
+    return null;
+};
+
+const getContainerFlowAxis = (
+    layoutParent: HTMLElement,
+    neighbourNode: Node | null,
+    context?: HtmlComponentDropZoneSizingContext
+): { axis: "horizontal" | "vertical"; reverse: boolean } => {
+    const style = getCachedComputedStyle(layoutParent, context);
+    const display = displayTokens(style.display);
+    const isRtl = style.direction === "rtl";
+
+    if (display.has("flex") || display.has("inline-flex")) {
+        const flexDirection = style.flexDirection || "row";
+        if (flexDirection === "row" || flexDirection === "row-reverse") {
+            const reversed = flexDirection === "row-reverse";
+            return { axis: "horizontal", reverse: isRtl ? !reversed : reversed };
+        }
+        return { axis: "vertical", reverse: flexDirection === "column-reverse" };
+    }
+
+    if (display.has("grid") || display.has("inline-grid")) {
+        // Strip named grid lines (e.g. "[main-start]") before counting resolved column tracks.
+        const columns = style.gridTemplateColumns.replace(/\[[^\]]*\]/g, "").trim();
+        const trackCount = columns && columns !== "none" ? columns.split(/\s+/).length : 1;
+        return { axis: trackCount > 1 ? "horizontal" : "vertical", reverse: isRtl && trackCount > 1 };
+    }
+
+    if (display.has("inline") || display.has("ruby") || layoutNodeFlow(neighbourNode, context) === "inline") {
+        return { axis: "horizontal", reverse: isRtl };
+    }
+
+    return { axis: "vertical", reverse: false };
+};
+
+const getContentBox = (element: HTMLElement, context?: HtmlComponentDropZoneSizingContext): DOMRect => {
+    const rect = element.getBoundingClientRect();
+    const style = getCachedComputedStyle(element, context);
+    const padLeft = (parseFloat(style.borderLeftWidth) || 0) + (parseFloat(style.paddingLeft) || 0);
+    const padRight = (parseFloat(style.borderRightWidth) || 0) + (parseFloat(style.paddingRight) || 0);
+    const padTop = (parseFloat(style.borderTopWidth) || 0) + (parseFloat(style.paddingTop) || 0);
+    const padBottom = (parseFloat(style.borderBottomWidth) || 0) + (parseFloat(style.paddingBottom) || 0);
+    const width = Math.max(0, rect.width - padLeft - padRight);
+    const height = Math.max(0, rect.height - padTop - padBottom);
+    return new DOMRect(rect.left + padLeft, rect.top + padTop, width, height);
+};
+
+interface SiblingArrangement {
+    axis: "x" | "y";
+    prevBeforeNext: boolean;
+    gapPx: number;
+}
+
+/**
+ * Classify whether two neighbouring visual rects sit side-by-side (x) or stacked (y).
+ * Returns null when the pair neither overlaps vertically nor horizontally (e.g. a CSS Grid
+ * or wrapped-flex row break between opposite-corner items).
+ */
+const classifySiblingPair = (prevRect: DOMRect, nextRect: DOMRect): SiblingArrangement | null => {
+    const verticalOverlap = Math.min(prevRect.bottom, nextRect.bottom) - Math.max(prevRect.top, nextRect.top);
+    const minHeight = Math.min(prevRect.height, nextRect.height);
+    const leftToRight = prevRect.right <= nextRect.left + SIBLING_ADJACENCY_TOLERANCE_PX;
+    const rightToLeft = nextRect.right <= prevRect.left + SIBLING_ADJACENCY_TOLERANCE_PX;
+    if (minHeight > 0 && verticalOverlap > minHeight * SIBLING_OVERLAP_RATIO && (leftToRight || rightToLeft)) {
+        return {
+            axis: "x",
+            prevBeforeNext: leftToRight,
+            gapPx: leftToRight ? nextRect.left - prevRect.right : prevRect.left - nextRect.right,
+        };
+    }
+    const horizontalOverlap = Math.min(prevRect.right, nextRect.right) - Math.max(prevRect.left, nextRect.left);
+    const minWidth = Math.min(prevRect.width, nextRect.width);
+    const topToBottom = prevRect.bottom <= nextRect.top + SIBLING_ADJACENCY_TOLERANCE_PX;
+    const bottomToTop = nextRect.bottom <= prevRect.top + SIBLING_ADJACENCY_TOLERANCE_PX;
+    if (minWidth > 0 && horizontalOverlap > minWidth * SIBLING_OVERLAP_RATIO && (topToBottom || bottomToTop)) {
+        return {
+            axis: "y",
+            prevBeforeNext: topToBottom,
+            gapPx: topToBottom ? nextRect.top - prevRect.bottom : prevRect.top - nextRect.bottom,
+        };
+    }
+    return null;
+};
+
+const computeVirtualDropZoneRect = (
+    parent: HTMLElement,
+    referenceNode: ChildNode | null,
+    context?: HtmlComponentDropZoneSizingContext
+): DOMRect => {
+    if (!parent.isConnected) {
+        return new DOMRect(0, 0, 0, 0);
+    }
+    const sizingCtx = context ?? createSizingContext();
+    const parentStyle = getCachedComputedStyle(parent, sizingCtx);
+    if (parentStyle.display === "none" || parentStyle.visibility === "hidden") {
+        return new DOMRect(0, 0, 0, 0);
+    }
+
+    const layoutContainer = getEffectiveLayoutContainer(parent, sizingCtx) ?? parent;
+    const prev = findVisualSibling(parent, referenceNode, "previous", sizingCtx);
+    const next = findVisualSibling(parent, referenceNode, "next", sizingCtx);
+
+    if (prev && next) {
+        const arrangement = classifySiblingPair(prev.rect, next.rect);
+        if (arrangement?.axis === "x") {
+            const x = arrangement.prevBeforeNext
+                ? (prev.rect.right + next.rect.left) / 2
+                : (next.rect.right + prev.rect.left) / 2;
+            const top = Math.min(prev.rect.top, next.rect.top);
+            const height = Math.max(Math.max(prev.rect.bottom, next.rect.bottom) - top, MIN_VIRTUAL_LINE_LENGTH);
+            return new DOMRect(x, top, 0, height);
+        }
+        if (arrangement?.axis === "y") {
+            const y = arrangement.prevBeforeNext
+                ? (prev.rect.bottom + next.rect.top) / 2
+                : (next.rect.bottom + prev.rect.top) / 2;
+            const left = Math.min(prev.rect.left, next.rect.left);
+            const width = Math.max(Math.max(prev.rect.right, next.rect.right) - left, MIN_VIRTUAL_LINE_LENGTH);
+            return new DOMRect(left, y, width, 0);
+        }
+
+        // Row wrap or non-overlapping diagonal pair: follow container flow axis.
+        const flow = getContainerFlowAxis(layoutContainer, prev.node, sizingCtx);
+        if (flow.axis === "horizontal") {
+            const x = flow.reverse ? prev.rect.left : prev.rect.right;
+            return new DOMRect(x, prev.rect.top, 0, Math.max(prev.rect.height, MIN_VIRTUAL_LINE_LENGTH));
+        }
+        const y = (prev.rect.bottom + next.rect.top) / 2;
+        const left = Math.min(prev.rect.left, next.rect.left);
+        const width = Math.max(Math.max(prev.rect.right, next.rect.right) - left, MIN_VIRTUAL_LINE_LENGTH);
+        return new DOMRect(left, y, width, 0);
+    }
+
+    if (next) {
+        const flow = getContainerFlowAxis(layoutContainer, next.node, sizingCtx);
+        if (flow.axis === "horizontal") {
+            const x = flow.reverse ? next.rect.right : next.rect.left;
+            return new DOMRect(x, next.rect.top, 0, Math.max(next.rect.height, MIN_VIRTUAL_LINE_LENGTH));
+        }
+        const y = flow.reverse ? next.rect.bottom : next.rect.top;
+        return new DOMRect(next.rect.left, y, Math.max(next.rect.width, MIN_VIRTUAL_LINE_LENGTH), 0);
+    }
+
+    if (prev) {
+        const flow = getContainerFlowAxis(layoutContainer, prev.node, sizingCtx);
+        if (flow.axis === "horizontal") {
+            const x = flow.reverse ? prev.rect.left : prev.rect.right;
+            return new DOMRect(x, prev.rect.top, 0, Math.max(prev.rect.height, MIN_VIRTUAL_LINE_LENGTH));
+        }
+        const y = flow.reverse ? prev.rect.top : prev.rect.bottom;
+        return new DOMRect(prev.rect.left, y, Math.max(prev.rect.width, MIN_VIRTUAL_LINE_LENGTH), 0);
+    }
+
+    // Empty container or empty explicit dropzone.
+    const contentBox = getContentBox(parent, sizingCtx);
+    if (contentBox.width === 0 && contentBox.height === 0) {
+        return new DOMRect(0, 0, 0, 0);
+    }
+    if (contentBox.height < 4) {
+        return new DOMRect(contentBox.left, contentBox.top, Math.max(contentBox.width, MIN_VIRTUAL_LINE_LENGTH), 0);
+    }
+    return contentBox;
+};
+
+// Strictly less than SIBLING_ADJACENCY_TOLERANCE_PX (4px) so parting can never flip classifySiblingPair.
+const PARTING_SHIFT_PX = 3;
+const PARTING_MIN_INNER_GAP_PX = 4;
+
+const computeVirtualDropZonePartingTargets = (
+    parent: HTMLElement,
+    referenceNode: ChildNode | null
+): DropZonePartingTargets | null => {
+    if (!parent.isConnected) {
+        return null;
+    }
+    const sizingCtx = createSizingContext();
+    const prev = findVisualSibling(parent, referenceNode, "previous", sizingCtx);
+    const next = findVisualSibling(parent, referenceNode, "next", sizingCtx);
+    if (!prev || !next || !(prev.node instanceof HTMLElement) || !(next.node instanceof HTMLElement)) {
+        return null;
+    }
+    const arrangement = classifySiblingPair(prev.rect, next.rect);
+    if (!arrangement || arrangement.gapPx < PARTING_MIN_INNER_GAP_PX) {
+        return null;
+    }
+
+    // Only part into existing outer whitespace so siblings never collide in gap: 0 layouts.
+    // Walk from DOM prev/next (not visually swapped first/second) so reversed/RTL layouts check outer neighbours.
+    const outerBefore = findVisualSibling(parent, prev.node, "previous", sizingCtx);
+    if (outerBefore) {
+        const outerArr = classifySiblingPair(outerBefore.rect, prev.rect);
+        if (outerArr && outerArr.axis === arrangement.axis && outerArr.gapPx < PARTING_SHIFT_PX) {
+            return null;
+        }
+    }
+    const outerAfter = findVisualSibling(parent, next.node.nextSibling, "next", sizingCtx);
+    if (outerAfter) {
+        const outerArr = classifySiblingPair(next.rect, outerAfter.rect);
+        if (outerArr && outerArr.axis === arrangement.axis && outerArr.gapPx < PARTING_SHIFT_PX) {
+            return null;
+        }
+    }
+
+    const first = arrangement.prevBeforeNext ? prev : next;
+    const second = arrangement.prevBeforeNext ? next : prev;
+
+    return {
+        axis: arrangement.axis,
+        prev: first.node as HTMLElement,
+        next: second.node as HTMLElement,
+        shiftPx: PARTING_SHIFT_PX,
+    };
+};
+
+const canAdvertiseImplicitContainerDropZone = (
+    element: HTMLElement,
+    context?: HtmlComponentDropZoneSizingContext
+): boolean => {
+    if (!element.isConnected) {
+        return false;
+    }
+    if (!APPENDABLE_CONTAINER_TAGS.has(element.tagName.toLowerCase())) {
+        return false;
+    }
+    // Exclude hidden and out-of-flow (position: absolute/fixed) elements so decorative
+    // empty overlays/backdrops (e.g. hero glow/orbit <div>s) don't hijack drops.
+    if (isOutOfFlowOrHidden(element, context)) {
+        return false;
+    }
+    return element.getBoundingClientRect().width >= MIN_IMPLICIT_CONTAINER_WIDTH;
+};
+
+const computeBelowElementDropZoneRect = (
+    element: HTMLElement,
+    context?: HtmlComponentDropZoneSizingContext
+): DOMRect => {
+    if (!element.isConnected) {
+        return new DOMRect(0, 0, 0, 0);
+    }
+    const style = getCachedComputedStyle(element, context);
+    if (style.display === "none" || style.visibility === "hidden") {
+        return new DOMRect(0, 0, 0, 0);
+    }
+    const rect = element.getBoundingClientRect();
+    return rect.width > 0 || rect.height > 0
+        ? new DOMRect(rect.left, rect.bottom, Math.max(rect.width, MIN_VIRTUAL_LINE_LENGTH), 0)
+        : new DOMRect(0, 0, 0, 0);
 };
 
 function designerEnableDropMode(self: HtmlComponent, dropping: DroppingSpecification, flags?: DropModeFlags) {
@@ -1028,18 +1322,18 @@ function designerEnableDropMode(self: HtmlComponent, dropping: DroppingSpecifica
     const providedDropzoneName = layoutProperties?.dropzone ?? undefined;
 
     const state = ensureState(self);
-    // Don't clear dropzones - we'll reuse existing ones if they exist
     const dropZones: DropZone[] = [];
     // The implicit default targets the whole root; explicit zones have comment boundaries.
     interface DropTarget {
         parent: HTMLElement;
         start: Comment | null;
         end: Comment | null;
+        /** Non-container top-level root (e.g. blank form <center>): draw below element to match serializer append-after. */
+        belowElement?: boolean;
     }
 
     // Adjacent zones share one insertion marker, including when either zone is empty.
     interface MarkerInfo {
-        marker: Element;
         dropZone: DropZone;
         dropzoneName: string;
         host: DropTarget;
@@ -1067,40 +1361,20 @@ function designerEnableDropMode(self: HtmlComponent, dropping: DroppingSpecifica
     const layoutPropsFromDropping =
         dropping?.pyLayoutProperties !== undefined ? toJs(dropping.pyLayoutProperties) : undefined;
     const components = self._Container.components ?? [];
-    const sizingContext: HtmlComponentDropZoneSizingContext = {
-        computedStyles: new WeakMap(),
-        layoutParents: new WeakMap(),
-        layoutFlows: new WeakMap(),
-    };
+    const sizingContext = createSizingContext();
 
-    const createMarker = (dropzoneName: string, minChildIdx: number, maxChildIdx: number | undefined) => {
-        // Key includes dropzone name and position to handle multiple markers per dropzone
-        const markerKey = `${dropzoneName}:${minChildIdx}:${maxChildIdx}`;
+    // Detached element used solely as the stable Map key in editState.dropZones;
+    // never inserted into the live DOM so CSS Grid/Flex/Block layouts never reflow.
+    const createMarker = () => document.createElement("div");
 
-        // Check if we already have a marker for this dropzone at this position
-        // enable dropmode multiple times will reuse the same markers
-        const existingMarker = state.designerDropZones.get(markerKey);
-        if (existingMarker && existingMarker.isConnected) {
-            return existingMarker;
-        }
-
-        // Create a new marker
-        const marker = document.createElement("div");
-        state.designerDropZones.set(markerKey, marker);
-        marker.dataset.anvilHtmlComponentDropzone = "";
-        marker.dataset.dropzoneName = dropzoneName;
-        marker.dataset.minChildIdx = String(minChildIdx);
-        marker.dataset.maxChildIdx = String(maxChildIdx);
-        return marker;
-    };
-
-    const childEntriesByDropzone = new Map<string, { index: number; dom: Element | null }[]>();
+    const childEntriesByDropzone = new Map<string, { index: number; dom: Element | null; isHtmlComponent: boolean }[]>();
     components.forEach((component, index) => {
         const dropzoneName = normalizeDropzoneTarget(state.componentTargets.get(component));
         const childEntries = childEntriesByDropzone.get(dropzoneName) ?? [];
         childEntries.push({
             index,
             dom: component.anvil$hooks?.domElement ?? null,
+            isHtmlComponent: component instanceof HtmlComponent,
         });
         childEntriesByDropzone.set(dropzoneName, childEntries);
     });
@@ -1136,11 +1410,6 @@ function designerEnableDropMode(self: HtmlComponent, dropping: DroppingSpecifica
         const isTailMarker = maxChildIdx === undefined && minChildIdx !== 0;
 
         const removeMarker = (markerInfo: MarkerInfo) => {
-            if (markerInfo.marker.isConnected) {
-                markerInfo.marker.remove();
-            }
-            const markerKey = `${markerInfo.dropzoneName}:${markerInfo.minChildIdx}:${markerInfo.maxChildIdx}`;
-            state.designerDropZones.delete(markerKey);
             const idx = dropZones.indexOf(markerInfo.dropZone);
             if (idx !== -1) {
                 dropZones.splice(idx, 1);
@@ -1222,12 +1491,26 @@ function designerEnableDropMode(self: HtmlComponent, dropping: DroppingSpecifica
             }
         }
 
+        const effectiveRef = referenceNode ?? hostElement.end;
+        const computeBounds = (ctx?: HtmlComponentDropZoneSizingContext) =>
+            hostElement.belowElement
+                ? computeBelowElementDropZoneRect(hostElement.parent, ctx)
+                : computeVirtualDropZoneRect(hostElement.parent, effectiveRef, ctx);
+        const initialRect = computeBounds(sizingContext);
+        if (initialRect.width === 0 && initialRect.height === 0) {
+            return null;
+        }
+
         // No existing marker claimed this insertion point (or we won the tie-break). Create one.
-        const marker = createMarker(dropzoneName, minChildIdx, maxChildIdx);
-        hostElement.parent.insertBefore(marker, referenceNode ?? hostElement.end);
-        sizeDesignerDropZoneMarker(marker, sizingContext);
+        const marker = createMarker();
         const dropZone: DropZone = {
             element: marker,
+            anchorElement: hostElement.parent,
+            expandable: false,
+            getBounds: () => computeBounds(),
+            getPartingTargets: hostElement.belowElement
+                ? undefined
+                : () => computeVirtualDropZonePartingTargets(hostElement.parent, effectiveRef),
             dropInfo: {
                 minChildIdx,
                 maxChildIdx,
@@ -1238,7 +1521,6 @@ function designerEnableDropMode(self: HtmlComponent, dropping: DroppingSpecifica
         // Store marker info for future coalescing checks
         if (isNeighbouringMarker) {
             addNeighbouringMarker({
-                marker,
                 dropZone,
                 dropzoneName,
                 host: hostElement,
@@ -1259,19 +1541,52 @@ function designerEnableDropMode(self: HtmlComponent, dropping: DroppingSpecifica
     // been reparsed away. The remaining $ namespace is parser/designer bookkeeping
     // and should not be exposed as a CCC drop target.
     const advertisedDropzones: [string, DropTarget][] = [];
+    let hasExplicitDropzone = false;
     for (const [name, dropzone] of state.dropzones) {
-        if (hideGeneratedDropzones && name.startsWith(INTERNAL_DROPZONE_NAME_PREFIX)) {
+        const isGenerated = name.startsWith(INTERNAL_DROPZONE_NAME_PREFIX);
+        if (!isGenerated) {
+            hasExplicitDropzone = true;
+        }
+        if (hideGeneratedDropzones && isGenerated) {
             continue;
         }
         const parent = dropzone.end.parentElement;
-        if (parent) {
-            advertisedDropzones.push([name, { parent, ...dropzone }]);
+        if (!parent) {
+            continue;
         }
+        if (isGenerated && NON_DROPPABLE_HTML_TAGS.has(parent.tagName.toLowerCase())) {
+            const entries = childEntriesByDropzone.get(normalizeDropzoneTarget(name)) ?? [];
+            const hasNonHtmlAnvilChild = entries.some((entry) => !entry.isHtmlComponent);
+            if (!hasNonHtmlAnvilChild) {
+                continue;
+            }
+        }
+        advertisedDropzones.push([name, { parent, ...dropzone }]);
     }
 
-    // If no dropzones exist in the active YAML carrier, advertise the whole component as the implicit default.
-    if (state.dropzones.size === 0 && isActiveYamlCarrier) {
-        advertisedDropzones.push([DEFAULT_DROPZONE_NAME, { parent: state.activeElement, start: null, end: null }]);
+    // Advertise an implicit default dropzone when no explicit dropzone exists and nothing
+    // was advertised (including when every parser-generated dropzone was filtered out):
+    // always on the active YAML carrier root, and on empty/leaf block containers promoted in the designer.
+    if (
+        advertisedDropzones.length === 0 &&
+        !hasExplicitDropzone &&
+        (isActiveYamlCarrier ||
+            (!flags?.asCustomComponentContainer &&
+                canAdvertiseImplicitContainerDropZone(state.activeElement, sizingContext)))
+    ) {
+        // renderHtml() sets activeElement to the single root element when present,
+        // and leaves activeElement === rootElement for empty or multi-root fragments.
+        const hasSingleRootElement = state.activeElement !== state.rootElement;
+        const hasExistingDefaultChildren = (childEntriesByDropzone.get(DEFAULT_DROPZONE_NAME)?.length ?? 0) > 0;
+        const belowElement =
+            isActiveYamlCarrier &&
+            hasSingleRootElement &&
+            !hasExistingDefaultChildren &&
+            !APPENDABLE_CONTAINER_TAGS.has(state.activeElement.tagName.toLowerCase());
+        advertisedDropzones.push([
+            DEFAULT_DROPZONE_NAME,
+            { parent: state.activeElement, start: null, end: null, belowElement },
+        ]);
     }
 
     for (const [dropzoneName, hostElement] of advertisedDropzones) {

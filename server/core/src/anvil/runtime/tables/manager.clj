@@ -20,13 +20,10 @@
                                (map :object_id)) use-quota!)
     (when use-quota! (use-quota! 0 (- (->> affected-media (filter :len) (map :len) (reduce + 0)))))))
 
-(def BASIC-COLUMN-TYPES #{"string" "number" "bool" "date" "datetime" "media" "simpleObject" "link_single"})
-(def COLSPEC-COLUMN-TYPES (conj BASIC-COLUMN-TYPES "liveObject" "liveObjectArray" "unresolved" "unresolvedArray"))
-
 (declare update-col-indexes!)
 (defn validate-colspec! [col-spec]
   (validation/check-keys! {:name string?
-                           :type COLSPEC-COLUMN-TYPES
+                           :type table-types/IN-DB-COLUMN-TYPES
                            :backend #{"anvil.tables.Row"}
                            :table_id int?
                            :admin_ui (constantly true)

@@ -4,6 +4,7 @@
             [clojure.pprint :refer [pprint]]
             [anvil.core.validation :as validation]
             [anvil.runtime.tables.manager :as tables-manager]
+            [anvil.runtime.tables.v2.table-types :as table-types]
             [crypto.random :as random]
             [anvil.runtime.tables.util :as tables-util]
             [anvil.runtime.tables.util :as table-util]
@@ -35,25 +36,23 @@
            {:type type})))
 
 (defn raw-column-from-yaml-schema [{:keys [name admin_ui client_hidden type target on_delete]} order table-id-from-python-name]
+  (when-not (contains? table-types/YAML-COLUMN-TYPES type)
+    (throw+ {:anvil/server-error (format "Not a valid column type: '%s'" type)}))
   (let [table-type (fn [type]
                      (if-let [tbl-id (table-id-from-python-name target)]
                        {:type     type
                         :backend  "anvil.tables.Row"
                         :table_id tbl-id}
-                       {:type "unresolved"}))
-        BASIC-COLUMN-TYPES #{"string" "number" "bool" "date" "datetime" "media" "simpleObject"}]
+                       {:type "unresolved"}))]
     (merge {:name          name
             :client_hidden client_hidden
             :admin_ui      admin_ui}
            (when order
              {:admin_ui (assoc admin_ui :order order)})
-           (or
-             (cond
-               (= type "link_single") (cond-> (table-type "liveObject") on_delete (assoc :on_delete on_delete))
-               (= type "link_multiple") (table-type "liveObjectArray")
-               (contains? BASIC-COLUMN-TYPES type) {:type type}
-               :else (throw+ {:anvil/server-error (format "Not a valid column type: '%s'" type)}))
-             {:type "unresolved"}))))
+           (cond
+             (= type "link_single") (cond-> (table-type "liveObject") on_delete (assoc :on_delete on_delete))
+             (= type "link_multiple") (table-type "liveObjectArray")
+             :else {:type type}))))
 
 (defn raw-index-from-yaml-schema [{:keys [type columns] :as _index} raw-cols]
   {:type type

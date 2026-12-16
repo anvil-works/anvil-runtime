@@ -108,10 +108,10 @@ describe("shared html-form fixtures against generated parser", () => {
         } as any);
 
         expect(serialized).toBe(
-            '<div></div>\n<anvil-component type="Button" name="b" prop:text="Click"></anvil-component>'
+            '<div>\n  <anvil-component type="Button" name="b" prop:text="Click"></anvil-component>\n</div>'
         );
         expect(parsed.container.properties?.html).toBe(
-            '<div></div>\n<anvil-dropzone name="$dz_0"></anvil-dropzone>'
+            '<div>\n  <anvil-dropzone name="$dz_0"></anvil-dropzone>\n</div>'
         );
         expect(parsed.components[0]?.layout_properties?.dropzone).toBe("$dz_0");
         expect((parsed as any).serialized_html).toBe(serialized);

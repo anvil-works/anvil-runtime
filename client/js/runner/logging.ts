@@ -16,7 +16,7 @@ export function setHooks(hooks: { onStdout: typeof onStdout, onUpdateReplState: 
 let accumulatingPrints: null | string = null,
     firstMsg: number | undefined;
 
-function flushLog() {
+export function flushLog() {
     if (accumulatingPrints !== null) {
         sendLogImpl({ print: accumulatingPrints });
         accumulatingPrints = null;

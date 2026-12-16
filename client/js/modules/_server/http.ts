@@ -101,6 +101,10 @@ async function trySend(jsonData: any, blobData: BlobContent[] = []) {
     return rv;
 }
 
+export async function sendHttpJson(jsonData: Record<string, unknown>): Promise<(string | ArrayBuffer)[]> {
+    return trySend(jsonData);
+}
+
 export async function makeRequest(
     request: OutstandingRequest,
     call: ReturnType<typeof serialize>,

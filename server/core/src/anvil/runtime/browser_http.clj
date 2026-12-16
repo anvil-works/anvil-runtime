@@ -108,14 +108,16 @@
      nil)))
 
 (defn- process-call-data [data {:keys [app-id app-session environment app-origin] :as request} app-yaml deserialiser serial-responder]
-  (let [request-template {:app           app-yaml
+  (let [{call-error :error call-origin :origin call-stack :call-stack}
+        (browser-ws/authorize-browser-call environment app-session data)
+        request-template {:app           app-yaml
                           :app-id        app-id
                           :environment   environment
                           :app-origin    app-origin
-                          :origin        :client
+                          :origin        call-origin
                           :session-state app-session
                           :use-quota?    true
-                          :call-stack    (list {:type :browser, :protocol-version (:v data)})}
+                          :call-stack    call-stack}
         func (or (:command data) (:method (:liveObjectCall data)))
         request-id (:id data)
         responder (serial-responder request-id)
@@ -131,13 +133,15 @@
                            (when (browser-ws/share-server-logs-with-client? environment app-session)
                              (responder r false)))
                          (responder r false)))}]
-    (when-let [[deserialised-data live-object] (do-deserialization deserialiser responder data)]
-      (dispatcher/dispatch! (assoc request-template
-                                   :vt_global (:vt_global deserialised-data)
-                                   :call (assoc (select-keys deserialised-data [:args :kwargs])
-                                                :func func
-                                                :live-object live-object))
-                            return-path))))
+    (if call-error
+      (responder {:error call-error} true)
+      (when-let [[deserialised-data live-object] (do-deserialization deserialiser responder data)]
+        (dispatcher/dispatch! (assoc request-template
+                                     :vt_global (:vt_global deserialised-data)
+                                     :call (assoc (select-keys deserialised-data [:args :kwargs])
+                                                  :func func
+                                                  :live-object live-object))
+                              return-path)))))
 
 (defn- process-data [request app-yaml deserialiser serial-responder]
   (let [data (get-json-data request)]
@@ -145,7 +149,12 @@
       "CALL" (do
                (process-call-data data request app-yaml deserialiser serial-responder)
                (process-chunk-data request deserialiser))
-      "LOG" (process-log-data data request))))
+      "LOG" (process-log-data data request)
+      "CLIENT_TEST_EVENT" (let [request-id (:id data)
+                                responder (serial-responder request-id)]
+                            (browser-ws/on-client-test-event! request data
+                                                              (fn [resp]
+                                                                (responder (assoc resp :type "CLIENT_TEST_EVENT_ACK") true)))))))
 
 (defn http-handler [{:keys [app-id app-session environment app-origin] :as request} app-yaml]
   (with-channel request channel

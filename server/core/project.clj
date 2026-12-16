@@ -25,6 +25,9 @@
                          [commons-io/commons-io "2.17.0"]
                          [org.apache.commons/commons-compress "1.28.0"]
                          [org.apache.commons/commons-lang3 "3.18.0"]  ; commons-compress-1.28.0 requires lang3-3.18.0
+                         ; 2.0.0 required by webauthn4j-core-0.11.1.RELEASE is vulnerable. webauthn4j only drops kerby
+                         ; from 0.28.0, which needs the FIDO handlers migrated off the 0.11 API.
+                         [org.apache.kerby/kerby-asn1 "2.1.2"]
                          ]
 
   :exclusions [[log4j]]

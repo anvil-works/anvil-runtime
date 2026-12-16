@@ -28,7 +28,7 @@
       :type type)))
 
 (defn echo [kwargs x]
-  (u/*rpc-print* "Session state:" @u/*session-state* "\n")
+  (u/*rpc-print* "Session state (redacted):" (select-keys @u/*session-state* [:http-echo-counter]) "\n")
   (u/*rpc-print* "Kwargs:" kwargs)
   (swap! u/*session-state* #(assoc % :http-echo-counter (inc (or (:http-echo-counter %) 0))))
   x)

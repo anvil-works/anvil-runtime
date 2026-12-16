@@ -1,6 +1,7 @@
 import anvil
 import anvil.server
 import anvil.tables
+from anvil.util import _call_chain_supports_protocol_version
 from anvil.server import Capability
 
 from .._base_classes import Row as BaseRow
@@ -98,32 +99,9 @@ VERSION_IDENTIFIER = {VERSION_KEY: 0}
 
 
 def _any_caller_needs_old_format():
-    """Check if ANY caller in the stack needs old cap update format.
-
-    We check uplinks and browsers because:
-    - Uplinks (user-controlled Python) might be old
-    - Browsers without a protocol version predate the new format
-    - Downlinks are deployed with the server and always support both formats
-
-    Returns True if we need old format, False if we can use new format.
-    """
-    call_context = anvil.server.context
-
-    # Check the full call stack
-    call_stack = getattr(call_context, 'call_stack', None)
-    if not call_stack:
-        return False  # No stack = internal call, use new format
-
-    for frame in call_stack:
-        # Check uplinks and browsers for version compatibility
-        if frame.type in ('uplink', 'client-uplink', 'browser'):
-            if frame.protocol_version is None:
-                # Unknown version - be conservative, assume old
-                return True
-            if frame.protocol_version < NEW_CAP_UPDATE_PROTOCOL_VERSION:
-                return True
-
-    return False
+    return not _call_chain_supports_protocol_version(
+        anvil.server.context, NEW_CAP_UPDATE_PROTOCOL_VERSION
+    )
 
 
 def _make_request_overrides(use_client_config, filter_client_hidden=False):

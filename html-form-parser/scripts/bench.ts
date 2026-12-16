@@ -1,6 +1,12 @@
+import * as parser from "@anvil-works/form-template-parser";
 import { performance } from "node:perf_hooks";
-import * as parser from "../dist/index.js";
-import { BenchCase, PROMOTION_MODES, PROMOTION_OPTIONS, RAW_CASES, PromotionMode } from "./dom-promotion-bench-cases";
+import {
+    type BenchCase,
+    PROMOTION_MODES,
+    PROMOTION_OPTIONS,
+    type PromotionMode,
+    RAW_CASES,
+} from "./dom-promotion-bench-cases.ts";
 
 type ModelStats = {
     componentCount: number;

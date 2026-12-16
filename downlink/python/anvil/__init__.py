@@ -143,8 +143,8 @@ def _get_service_client_config(path):
 
 class _AppInfo:
     class _Environment:
-        def __init__(self, description=None, tags=[], **kwargs):
-            self.__dict__.update(name=description, tags=tags, **kwargs)
+        def __init__(self, description=None, tags=None, **kwargs):
+            self.__dict__.update(name=description, tags=[] if tags is None else tags, **kwargs)
 
         def __setattr__(self, key, value):
             raise AttributeError("This object is read-only")

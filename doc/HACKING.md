@@ -27,7 +27,7 @@ The Runtime and App Server are split up into a few modules. Broadly, client code
 
 ### Prerequisites
 
-To build the standalone runtime, you will need [Leiningen](https://leiningen.org) and [NPM](https://npmjs.com)/Node.
+To build the standalone runtime, you will need [Leiningen](https://leiningen.org) and [Node 26+](https://nodejs.org) (with [NPM](https://npmjs.com) or [pnpm](https://pnpm.io)).
 
 You will also need to (locally) install the `embedded-traefik` library. Do this in a separate directory from the Anvil source code:
 

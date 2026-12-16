@@ -12,6 +12,7 @@
             [anvil.util :as util]
             [anvil.dispatcher.serialisation.blocking-hacks :as blocking-hacks])
   (:import (java.io ByteArrayInputStream SequenceInputStream)
+           (java.net URI)
            (java.util Collections)
            (anvil.dispatcher.types SerialisableForRpc BlobMedia MediaDescriptor Media)))
 
@@ -211,17 +212,49 @@
 
     resp))
 
+(defn- google-download-url? [^String url]
+  ;; Use java.net.URI, as http-kit does, so we check the host it will connect to.
+  (when-let [^URI uri (try (URI. url) (catch Exception _ nil))]
+    (and (= "https" (.getScheme uri))
+         (let [host (.getHost uri)]
+           (or (= "www.googleapis.com" host)
+               ;; Older Drive download URLs point at hosts like doc-0s-9g-docs.googleusercontent.com
+               (some->> host (re-matches #"doc-[a-z0-9-]+-docs\.googleusercontent\.com")))))))
+
+(defn- fetch-google-download
+  "GETs a Drive download URL with credentials. Follows redirects itself, so it can
+   refuse any hop that leaves Google's download hosts."
+  [^String url creds]
+  (loop [url url
+         redirects-left 10]
+    (when-not (google-download-url? url)
+      (throw+ (general-drive-error "Cannot download file: Not a Google Drive download URL")))
+    (let [resp @(http/request (add-credentials {:keepalive        -1
+                                                :url              url
+                                                :method           :get
+                                                :as               :byte-array
+                                                :follow-redirects false} creds) nil)
+          location (when (#{301 302 303 307 308} (:status resp))
+                     (get-in resp [:headers :location]))]
+      (cond
+        (not location) resp
+        (pos? redirects-left) (recur (str (.resolve (URI. url) ^String location)) (dec redirects-left))
+        :else (throw+ (general-drive-error "Google Drive download failed (too many redirects)"))))))
+
 (defn get-content [_kwargs ^String download-url creds]
   (ensure-whitelist-ok ::file-download-url download-url creds false "download file")
 
-  (let [resp @(http/request (add-credentials {:keepalive -1
-                                              :url       download-url
-                                              :method    :get
-                                              :as        :byte-array} creds) nil)
+  ;; The whitelist is not enough: "google-user" credentials skip it, so
+  ;; fetch-google-download also checks the URL is a Google download URL.
+  (let [resp (fetch-google-download download-url creds)]
 
-        arr (:body resp)]
+    (when (:error resp)
+      (throw (Exception. (str (:error resp)))))
 
-    (BlobMedia. (get-in resp [:headers :content-type]) arr (second (re-matches #".*/([^/]+)" download-url)))))
+    (when-not (<= 200 (:status resp) 299)
+      (throw+ (general-drive-error (str "Google Drive download failed (code " (:status resp) ")"))))
+
+    (BlobMedia. (get-in resp [:headers :content-type]) (:body resp) (second (re-matches #".*/([^/]+)" download-url)))))
 
 (def mk-http-media)
 

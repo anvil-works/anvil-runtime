@@ -48,7 +48,7 @@ import { signalConnectionState } from "@runtime/modules/_server/connection-state
 import { setOnDebuggerMessage } from "@runtime/modules/_server/handlers";
 import { registerServerCallSuspension } from "@runtime/modules/_server/rpc";
 import { data } from "@runtime/runner/data";
-import { anvilMod, funcFastCall, withAnvilErrorInfo } from "@runtime/runner/py-util";
+import { anvilMod, funcFastCall, getAnvilErrorInfo, withAnvilErrorInfo } from "@runtime/runner/py-util";
 import { anvilAppOnline } from "../app_online";
 import { globalSuppressLoading } from "../utils";
 import { loading_indicator } from "./_anvil/loading-indicator";
@@ -423,7 +423,7 @@ function server(appId: string, appOrigin: string) {
                 if (self.ob$type !== pyMod["AnvilWrappedError"]) {
                     return r;
                 }
-                const type = self._anvil?.errorObj?.type;
+                const type = getAnvilErrorInfo(self)?.type;
                 if (type === undefined) {
                     return r;
                 }

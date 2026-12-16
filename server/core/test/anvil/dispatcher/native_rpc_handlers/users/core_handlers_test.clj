@@ -1,5 +1,7 @@
 (ns anvil.dispatcher.native-rpc-handlers.users.core-handlers-test
-  (:require [anvil.dispatcher.native-rpc-handlers.cookies :as cookies]
+  (:require [anvil.core.worker-pool :as worker-pool]
+            [anvil.dispatcher.core :as dispatcher]
+            [anvil.dispatcher.native-rpc-handlers.cookies :as cookies]
             [anvil.dispatcher.native-rpc-handlers.users.core :as users]
             [anvil.dispatcher.native-rpc-handlers.users.util :as user-util]
             [anvil.dispatcher.native-rpc-handlers.util :as rpc-util]
@@ -82,6 +84,33 @@
   (with-redefs [secrets/encrypt-str-with-global-key (fn [& _] (throw (RuntimeException. "boom")))]
     (is (thrown? RuntimeException
                  (users/generate-email-link-token nil "token@test.com" "login")))))
+
+;; Covers the registered RPC refusing client callers while still serving server code.
+;; This matters because a browser-minted token lets anyone log in as, or reset the password of,
+;; any user in the app.
+(deftest generate-email-link-token-rpc-is-server-only
+  (with-redefs [worker-pool/run-task!* (fn [f _] (f))
+                secrets/encrypt-str-with-global-key (fn [_ token] token)]
+    (let [handler (get-in @dispatcher/native-rpc-handlers ["anvil.private.users.generate_email_link_token" :fn])
+          call! (fn [origin]
+                  (let [responses (atom [])]
+                    (handler {:origin origin
+                              :app-id "app-123"
+                              :call   {:func "anvil.private.users.generate_email_link_token"
+                                       :args ["victim@test.com" "pw-reset"]}}
+                             {:respond! #(swap! responses conj %)})
+                    @responses))]
+      (testing "client code is refused and gets no token"
+        (let [[response & more] (call! :client)]
+          (is (nil? more))
+          (is (nil? (:response response)))
+          (is (re-find #"Permission denied" (str (get-in response [:error :message]))))))
+      (testing "server code still gets a token"
+        (let [[response] (call! :server)
+              [email app-id _time kind] (.split ^String (:response response) "#")]
+          (is (= "victim@test.com" email))
+          (is (= "app-123" app-id))
+          (is (= "pw-reset" kind)))))))
 
 ;; Covers reading the remembered login email cookie and swallowing cookie-layer failures.
 ;; This matters because login form prefill should degrade safely, and it's better covered in Clojure

@@ -74,6 +74,8 @@
 
 (def override-session-expiry-timeout-mins nil)
 
+(defonce default-user-fetch-spec nil)
+
 (defn set-config! [hook-map]
   (let [vars (-> (ns-publics 'anvil.runtime.conf)
                  (dissoc 'set-config!))]

@@ -88,6 +88,7 @@
 
    "anvil.private.mk_LazyMedia"              (native-util/wrap-native-fn
                                                (fn [kwargs mime-type func & args]
+                                                 (native-util/require-server! "create a LazyMedia")
                                                  (lazy-media/mk-LazyMedia-with-correct-mac {:manager   "py", :id (util/write-json-str [func args kwargs]),
                                                                                             :mime-type mime-type, :name func}
                                                                                            native-util/*req*)))

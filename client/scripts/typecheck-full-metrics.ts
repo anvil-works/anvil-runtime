@@ -1,8 +1,11 @@
 import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
+
+const tscPath = createRequire(import.meta.url).resolve("typescript/bin/tsc");
 
 const result = spawnSync(
-    "pnpm",
-    ["exec", "tsc", "--noEmit", "-p", "tsconfig.json", "--skipLibCheck", "--pretty", "false"],
+    process.execPath,
+    [tscPath, "--noEmit", "-p", "tsconfig.json", "--skipLibCheck", "--pretty", "false"],
     {
         cwd: process.cwd(),
         encoding: "utf8",
@@ -19,13 +22,13 @@ const errorLines = output
     .filter((line) => line.includes(": error TS"))
     .filter(Boolean);
 
-const getFileFromLine = (line) => {
+const getFileFromLine = (line: string): string => {
     const splitIndex = line.indexOf("(");
     return splitIndex === -1 ? line : line.slice(0, splitIndex);
 };
 
-const countByFile = (lines) => {
-    const byFile = new Map();
+const countByFile = (lines: string[]): Map<string, number> => {
+    const byFile = new Map<string, number>();
     for (const line of lines) {
         const file = getFileFromLine(line);
         byFile.set(file, (byFile.get(file) ?? 0) + 1);

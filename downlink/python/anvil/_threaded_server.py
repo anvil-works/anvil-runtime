@@ -150,7 +150,10 @@ waiting_for_calls = threading.Condition() if MULTITHREADED else None
 
 
 def _call_chain_supports_portable_exceptions():
-    return _server._call_chain_supports_protocol_version(
+    # Lazy import avoids a circular import while anvil.server is initialising.
+    from .util import _call_chain_supports_protocol_version
+
+    return _call_chain_supports_protocol_version(
         call_context, _server.PORTABLE_EXCEPTION_PROTOCOL_VERSION
     )
 

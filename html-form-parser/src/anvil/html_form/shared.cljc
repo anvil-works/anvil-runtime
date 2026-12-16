@@ -231,6 +231,12 @@
 (defn anvil-block? [element] (= "anvil-block" (lower-tag-name element)))
 (defn anvil-form? [element] (= "anvil-form" (lower-tag-name element)))
 
+(def anvil-template-tags
+  #{"anvil-block" "anvil-component" "anvil-dropzone" "anvil-form" "anvil-slot"})
+
+(defn anvil-template-tag? [element]
+  (contains? anvil-template-tags (lower-tag-name element)))
+
 (defn whitespace-text? [node]
   (and (= "#text" (raw/node-name node))
        (boolean (re-matches #"\s*" (or (raw/text-value node) "")))))

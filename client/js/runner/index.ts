@@ -5,13 +5,13 @@ import { pyCallable, pyCallOrSuspend, pyDict, pyNone, pyRuntimeError, pyStr, pyT
 import "../extra-python-modules";
 import "../messages";
 import * as _jsComponentApi from "./components-in-js/public-api";
+import { runClientTests } from "./client-tests";
 import { data, setData, SetDataParams } from "./data";
 import "./error-handling";
-import { isCustomAnvilError } from "./error-handling";
 import { setLegacyOptions } from "./legacy-features";
 import { setLoading } from "./loading-spinner";
 import { logEvent } from "./logging";
-import { anvilMod, anvilServerMod, jsObjToKws, reportError } from "./py-util";
+import { anvilMod, anvilServerMod, getAnvilErrorInfo, jsObjToKws, reportError } from "./py-util";
 import { setupPythonEnvironment } from "./python-environment";
 import { warn } from "./warnings";
 import { hooks } from "./data";
@@ -183,7 +183,7 @@ function printComponents(printId: string, printKey: string) {
             let data;
             if (e instanceof Sk.builtin.BaseException) {
                 data = {
-                    type: isCustomAnvilError(e) ? e._anvil.errorObj.type || e.tp$name : e.tp$name,
+                    type: getAnvilErrorInfo(e)?.type || e.tp$name,
                     message: toJs(e.args.v[0] || ""),
                     trace: [] as [string, string][],
                 };
@@ -270,6 +270,8 @@ window.openForm = openForm;
 window.openMainModule = openMainModule;
 // @ts-ignore
 window.printComponents = printComponents;
+// @ts-ignore
+window.runClientTests = runClientTests;
 
 // Entry points for old (legacy) JS interop API
 $(window).on("_anvil-call", function (e, resolve, reject) {

@@ -198,7 +198,8 @@
                      :dependencies [{:dep_id "widgets" :version {:dev true}}]}
              "PrivateWidgets" {:can_depend false}})]
       (is (= ["Main"] content-loads))
-      (is (= {:error "Permission denied" :logical_dep_id "widgets"}
+      (is (= {:error "This app does not have permission to load one of its dependencies."
+              :logical_dep_id "widgets"}
              (dissoc (get-in content [:dependency_code "PrivateWidgets"]) :config)))
       (is (empty? (:dependency_order content))))))
 

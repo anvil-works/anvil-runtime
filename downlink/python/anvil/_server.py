@@ -643,20 +643,6 @@ def strip_portable_exception(error_response, reconstruction_error=None):
     return response
 
 
-def _call_chain_supports_protocol_version(call_context, protocol_version):
-    """Return whether every versioned caller supports protocol_version."""
-    call_stack = getattr(call_context, "call_stack", None) or ()
-    for frame in call_stack:
-        if frame.type not in ("browser", "uplink", "client-uplink"):
-            continue
-        if (
-            frame.protocol_version is None
-            or frame.protocol_version < protocol_version
-        ):
-            return False
-    return True
-
-
 def get_liveobject_cache_filter_spec(input_data):
     """Returns a specification of a filter for LiveObject cache updates, which passes only LiveObjects present in input_data"""
     spec = {}
@@ -712,6 +698,7 @@ def apply_cache_updates(cache_updates, objects_to_walk):
 class MaybeWrappedError(Exception):
     def __init__(self, message=""):
         if isinstance(message, dict):
+            self._anvil_error_obj = message
             Exception.__init__(self, message["message"])
         else:
             Exception.__init__(self, message)
@@ -857,6 +844,8 @@ def _report_exception(request_id, include_portable_exception):
             "id": request_id
         }
     elif isinstance(exc_value, MaybeWrappedError):
+        if hasattr(exc_value, "_anvil_error_obj"):
+            trace = exc_value._anvil_error_obj.get("trace", []) + trace[1:]
         return {
             "error": {
                 "type": "anvil.server.%s" % exc_type.__name__,

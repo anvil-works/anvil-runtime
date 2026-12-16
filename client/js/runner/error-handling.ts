@@ -13,6 +13,7 @@ import {
 import Modal from "../modules/modal";
 import { logEvent } from "./logging";
 import { isOpaqueScriptError } from "./opaque-script-error";
+import { type AnvilErrorInfo, getAnvilErrorInfo } from "./py-util/error-utils";
 
 // overrides the dom-lib OnErrorEventHandlerNonNull
 interface OnErrorEventHandlerNonNull {
@@ -31,31 +32,6 @@ declare global {
     }
 }
 
-// We add some information to python exceptions
-export interface CustomAnvilError extends pyBaseException {
-    _anvil: { errorObj: { type: string; bindingErrors?: BindingError[] } };
-}
-
-export interface BindingError {
-    // We can't send a python object in a message so we delete the exception
-    exception?: pyBaseException & Partial<CustomAnvilError>;
-    traceback: {
-        filename: string;
-        lineno: string;
-    }[];
-    message: string;
-    formName: string;
-    binding: {
-        component_name: string;
-        property: string;
-        code: string;
-    };
-}
-
-export const isCustomAnvilError = (e: any): e is CustomAnvilError => {
-    return e._anvil && e._anvil.errorObj;
-};
-
 window.onunhandledrejection = (event) => {
     window.onerror(null, null, null, null, event.reason);
 };
@@ -68,7 +44,7 @@ interface ErrorHooks {
         traceback: { filename: string; lineno: string }[];
         type: string;
         msg: string;
-        errorObj?: pyBaseException;
+        errorObj?: AnvilErrorInfo;
     }): void;
     onRuntimeError?: OnErrorEventHandlerNonNull;
     onUncaughtRuntimeError?(err: {
@@ -149,10 +125,10 @@ function _isExternalError(err: any): err is pyExternalError {
     return err.nativeError != null;
 }
 
-function handlePythonError(pyErrorObj: pyBaseException & { _anvil?: any }) {
+function handlePythonError(pyErrorObj: pyBaseException) {
     const args = toJs(pyErrorObj.args) as any[];
     const msg = args[0];
-    const errorObj = pyErrorObj._anvil?.errorObj;
+    const errorObj = getAnvilErrorInfo(pyErrorObj);
     const traceback = pyErrorObj.traceback;
     let type;
     if (errorObj) {

@@ -3,6 +3,33 @@
             [anvil.runtime.tables.schema :refer :all]
             [clojure.pprint :refer [pprint]]))
 
+(deftest unresolved-columns-round-trip-through-yaml
+  (doseq [type ["unresolved" "unresolvedArray"]]
+    (testing type
+      (let [column {:name "value" :type type :client_hidden true :admin_ui {:width 120 :order 3}}
+            yaml-column (yaml-schema-column-from-raw-column column {})]
+        (is (= {:name "value" :type type :client_hidden true :admin_ui {:width 120}}
+               yaml-column))
+        (is (= column (raw-column-from-yaml-schema yaml-column 3 {})))))))
+
+(deftest yaml-schema-rejects-raw-link-types
+  (doseq [type ["liveObject" "liveObjectArray"]]
+    (testing type
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Not a valid column type"
+                           (raw-column-from-yaml-schema {:name "link" :type type} nil {}))))))
+
+(deftest link-types-are-converted-before-raw-validation
+  (doseq [[yaml-type raw-type] [["link_single" "liveObject"]
+                              ["link_multiple" "liveObjectArray"]]]
+    (testing yaml-type
+      (let [yaml-column {:name "link" :type yaml-type :target "target"}
+            raw-column (raw-column-from-yaml-schema yaml-column nil {"target" 42})]
+        (is (= raw-type (:type raw-column)))
+        (is (= yaml-column
+               (select-keys (yaml-schema-column-from-raw-column raw-column {42 "target"}) [:name :type :target])))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid value for 'type'"
+                             (yaml-schema-column-from-raw-column (assoc raw-column :type yaml-type) {42 "target"})))))))
+
 (deftest test-schema-diff
   (let [tables {"people"    {:title   "People"
                             :server  "full"

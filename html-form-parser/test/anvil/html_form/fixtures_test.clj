@@ -294,6 +294,29 @@
         #"must be a YAML object"
         (html-form/parse-form-template-source "not-an-object" {:format "yaml"}))))
 
+(deftest serializes-implicit-default-children-inside-empty-promoted-container-on-jvm
+  (reset-dropzone-generator!)
+  (let [parsed (html-form/parse-container-form
+                 "<main>\n    <div anvil:name=\"task_list\"></div>\n    <input anvil:name=\"field\" type=\"text\">\n</main>"
+                 "HtmlComponent"
+                 {:domNodePromotion "annotated"})
+        updated (-> parsed
+                    (assoc-in [:components 0 :components]
+                              [{:type "Button" :name "button_1" :properties {:text "Add"} :layout_properties {}}])
+                    (assoc-in [:components 1 :components]
+                              [{:type "Button" :name "after_void" :properties {:text "Go"} :layout_properties {}}]))
+        serialized (html-form/serialize-form-container updated {:parserOptions {:domNodePromotion "annotated"}})]
+    (is (= (str "<main>\n"
+                "    <div anvil:name=\"task_list\">\n"
+                "        <anvil-component type=\"Button\" name=\"button_1\" prop:text=\"Add\"></anvil-component>\n"
+                "    </div>\n"
+                "    <div anvil:name=\"field\">\n"
+                "        <input type=\"text\" />\n"
+                "        <anvil-component type=\"Button\" name=\"after_void\" prop:text=\"Go\"></anvil-component>\n"
+                "    </div>\n"
+                "</main>")
+           serialized))))
+
 (deftest shared-fixtures-against-jvm-parser
   (doseq [file (fixture-files fixture-root)]
     (let [{:strs [name expected expectedSerializedHtml] :as fixture} (read-fixture file)

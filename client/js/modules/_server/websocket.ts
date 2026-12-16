@@ -4,7 +4,8 @@ import { signalConnectionState } from "./connection-state";
 import { diagnosticData, diagnosticEvent } from "./diagnostics";
 import { handleMessage } from "./handlers";
 import { Profile } from "./profile";
-import { incHeartbeatCount, outstandingRequests } from "./rpc";
+import { getNumOutstandingRequests, incHeartbeatCount, outstandingRequests } from "./rpc";
+import { rejectPendingTestEventsForSocket } from "./test-events";
 
 export let websocket: Promise<AnvilWebSocket> | null = null; // Promise of a WebSocket
 
@@ -22,16 +23,8 @@ const KEEP_ALIVE_DATA = {
     kwargs: {},
 } as const;
 
-function heartbeatInterval(ws: WebSocket) {
-    const heartbeatId = setInterval(() => {
-        try {
-            ws.send(JSON.stringify({ ...KEEP_ALIVE_DATA, id: "client-keepalive-" + incHeartbeatCount() }));
-        } catch (e) {
-            console.error("Failed to send client keepalive.", e);
-        }
-    }, 5000);
-    return () => clearInterval(heartbeatId);
-}
+const HEARTBEAT_INTERVAL = 5000;
+const RESPONSE_TIMEOUT_WHEN_IDLE = 5000;
 
 const getWebSocketEndpoint = () => {
     const base = window.anvilAppOrigin.replace(/^http/, "ws");
@@ -67,21 +60,33 @@ export function connect(profile?: Profile): Promise<AnvilWebSocket> {
 
     const ws = new AnvilWebSocket(getWebSocketEndpoint());
     window.anvilWebsocket = ws;
+    let finished = false;
     let heartbeatIntervalDispose = () => {};
+    let responseTimeout: ReturnType<typeof setTimeout> | undefined;
+
+    const clearResponseTimeout = () => {
+        clearTimeout(responseTimeout);
+        responseTimeout = undefined;
+    };
 
     ws.onopen = () => {
         diagnosticEvent("connected");
         signalConnectionState("connected");
         connectedProfile?.end();
         // Start keepalive heartbeat
-        heartbeatIntervalDispose = heartbeatInterval(ws);
+        const heartbeatId = setInterval(heartbeat, HEARTBEAT_INTERVAL);
+        heartbeatIntervalDispose = () => clearInterval(heartbeatId);
         deferred.resolve(ws);
     };
 
     const onclose = (evt: any) => {
+        // A locally failed socket can report error/close after its replacement is open.
+        if (finished) return;
+        finished = true;
         signalConnectionState("lost");
         // Stop keepalive heartbeat
         heartbeatIntervalDispose();
+        clearResponseTimeout();
         if (websocket === deferred.promise) {
             websocket = null;
         }
@@ -93,6 +98,40 @@ export function connect(profile?: Profile): Promise<AnvilWebSocket> {
             if (outstandingRequests[i].ws == evt.target || outstandingRequests[i].ws == null) {
                 outstandingRequests[i].onerror(evt);
             }
+        }
+        rejectPendingTestEventsForSocket(evt.target, evt);
+    };
+
+    const reconnectIfIdle = (message: string) => {
+        // A call may have started since the probe was sent. Leave its transport
+        // alone so TCP can recover and deliver the original result.
+        if (finished || getNumOutstandingRequests() > 0) return;
+        diagnosticEvent("timeout");
+        // Release the cached socket immediately; its close handshake may take minutes.
+        onclose({ target: ws, message });
+        ws.close();
+        void connect().catch(() => {
+            // A failed opening handshake is reported normally; a later call can try again.
+        });
+    };
+
+    // Send a heartbeat every 5s no matter what. Consider the websocket dead if we
+    // don't get a response within 5s and we're idle. If there are outstanding
+    // requests, give them as long as possible to return - rely on the TCP socket
+    // eventually closing to clean things up in that case.
+    const heartbeat = () => {
+        if (finished) return;
+        if (getNumOutstandingRequests() === 0 && responseTimeout === undefined) {
+            responseTimeout = setTimeout(() => {
+                responseTimeout = undefined;
+                reconnectIfIdle("WebSocket keepalive timed out");
+            }, RESPONSE_TIMEOUT_WHEN_IDLE);
+        }
+        try {
+            ws.send(JSON.stringify({ ...KEEP_ALIVE_DATA, id: "client-keepalive-" + incHeartbeatCount() }));
+        } catch (e) {
+            console.error("Failed to send client keepalive.", e);
+            reconnectIfIdle("Failed to send WebSocket keepalive");
         }
     };
 
@@ -109,6 +148,9 @@ export function connect(profile?: Profile): Promise<AnvilWebSocket> {
     };
 
     ws.onmessage = (e) => {
+        if (finished) return;
+        // Any incoming traffic proves transport liveness, including keepalive replies.
+        clearResponseTimeout();
         anvilAppOnline.updateStatus(true);
         diagnosticData.nReceived++;
         handleMessage(e.data);

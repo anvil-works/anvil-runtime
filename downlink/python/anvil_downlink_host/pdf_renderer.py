@@ -51,14 +51,18 @@ def init():
 # Sandboxing args for PS2PDF
 def run_ps2pdf(quality, infile, outfile):
     with TemporaryDirectory() as tmpdir:
+        jail_tmp = None
         if os.getuid() != 0 or DISABLE_SANDBOX:
             args = ["/usr/bin/ps2pdf", f"-dPDFSETTINGS=/{quality}", infile, outfile]
         else:
-            os.mkdir(tmpdir+"/tmp")
-            print("ls "+tmpdir)
-            os.system("ls "+tmpdir)
-            os.chmod(infile, 0o644)
-            os.chmod(outfile, 0o666)
+            # On hosts with Ubuntu's AppArmor "gs" profile (25.04+), /usr/bin/gs is confined
+            # even inside our (unconfined, privileged) container. That profile only lets gs
+            # write files it owns under /tmp, so we hand it a nobody-owned /tmp in the jail
+            # (no tmpfs, no file bind-mounts) and copy the files in and out.
+            jail_tmp = tmpdir+"/tmp"
+            os.mkdir(jail_tmp, 0o700)
+            shutil.copyfile(infile, jail_tmp+"/input.pdf")
+            subprocess.run(["chown", "-R", "nobody", jail_tmp], check=True)
             os.chmod(tmpdir, 0o755)
             args = ["minijail0",
                     ## Errors on stdout, please (defaults to syslog)
@@ -80,23 +84,21 @@ def run_ps2pdf(quality, infile, outfile):
                     "-N",
                     # Pivot-root to our temporary directory
                     "-P", tmpdir,
-                    # Add a /tmp filesystem
-                    "-t",
                     # Mount in system files ps2pdf needs
                     "-b", "/usr", "-b", "/bin", "-b", "/lib", "-b", "/lib64", "-b", "/etc", "-b", "/dev/urandom", "-b", "/var/lib/ghostscript",
                     # Only permit a few system calls
                     "-S", anvil_downlink_host.__path__[0]+"/ps2pdf-seccomp.policy",
-                    # Mount in the files (only the output is writable)
-                    "-b", infile+",/input.pdf",
-                    "-b", outfile+",/output.pdf,1",
                     # Now the actual invocation
                     "/usr/bin/ps2pdf",
                     f"-dPDFSETTINGS=/{quality}",
-                    "/input.pdf",
-                    "/output.pdf"
+                    "/tmp/input.pdf",
+                    "/tmp/output.pdf"
                     ]
         print(" ".join(args))
-        return subprocess.run(args, capture_output=True)
+        result = subprocess.run(args, capture_output=True)
+        if jail_tmp and os.path.exists(jail_tmp+"/output.pdf"):
+            shutil.copyfile(jail_tmp+"/output.pdf", outfile)
+        return result
 
 
 

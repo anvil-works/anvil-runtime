@@ -68,19 +68,22 @@
        (resp/status 500))))
 
 (defn with-anvil-cookies [resp session]
-  ;; Takes the current value of the anvil cookies from the session and puts them onto an HTTP response
-  (update-in resp [:cookies] #(into (or % {})
-                                    (for [type [:local :shared]]
-                                      [(get conf/app-cookie-names type)
-                                       (merge {:value     (or (when-let [cookie-serialised (get-in @session [:cookies type])] cookie-serialised) "")
-                                               :path      "/"
-                                               :http-only true
-                                               :max-age   2147483647}
-                                              (when conf/force-secure-cookies?
-                                                {:same-site :none
-                                                 :secure    true})
-                                              (when (= type :shared)
-                                                {:domain (:shared-cookie-domain @session)}))]))))
+  ;; Takes the current value of the anvil cookies from the session and puts them onto an HTTP response.
+  ;; Client test sessions keep cookies strictly in-session so tests cannot clobber the developer's browser cookies.
+  (if (and session (:client-test-run-id @session))
+    resp
+    (update-in resp [:cookies] #(into (or % {})
+                                      (for [type [:local :shared]]
+                                        [(get conf/app-cookie-names type)
+                                         (merge {:value     (or (when-let [cookie-serialised (get-in @session [:cookies type])] cookie-serialised) "")
+                                                 :path      "/"
+                                                 :http-only true
+                                                 :max-age   2147483647}
+                                                (when conf/force-secure-cookies?
+                                                  {:same-site :none
+                                                   :secure    true})
+                                                (when (= type :shared)
+                                                  {:domain (:shared-cookie-domain @session)}))])))))
 
 (defonce service-snippet-fns (atom {}))
 
@@ -156,7 +159,7 @@
 
 ;; The meat of this logic
 
-(defn serve-app [{:keys [app-id environment environment-from-url app-session] :as req} client-params {:keys [action print-id print-key form-name module-name form-arg-json replace-url app-startup-data-json] :as what-to-do}]
+(defn serve-app [{:keys [app-id environment environment-from-url app-session] :as req} client-params {:keys [action print-id print-key test-run-token form-name module-name form-arg-json replace-url app-startup-data-json] :as what-to-do}]
   (util/timeit "Serve app" [checkpoint!]
     (let [environment (or environment-from-url environment) ;; Ignore overrides from the session on reload
           [app-info app-map style head-html commit-id]
@@ -197,7 +200,8 @@
             (swap! app-session assoc
                    :anvil.runtime/replacement-session false
                    :environment environment)
-            (runtime-util/reload-anvil-cookies! (:app-session req) req)
+            (when-not (= action :run-client-tests)
+              (runtime-util/reload-anvil-cookies! (:app-session req) req))
             (metrics/inc! :api/runtime-serve-app-total)
 
             (sessions/persist! app-session)
@@ -251,17 +255,22 @@
                                                                                                                  "appStartupData" app-startup-data-json}
                                                                                                                 client-params)) ");"
                                                   "const loadAppAfter = window.anvil._loadAppAfter || [];"
-                                                  "loadApp.then(function() { Promise.all(loadAppAfter).then(function() {"
-                                                  (condp = action
-                                                    :run-app (let [startup (or (:startup app-map) {:type "form" :module (:startup_form app-map)})]
-                                                               (if (= "module" (:type startup))
-                                                                 (str "window.openMainModule(" (util/write-json-str (:module startup)) ");")
-                                                                 (str "window.openForm(" (util/write-json-str (:module startup)) ");")))
-                                                    :open-module (str "window.openMainModule(" (util/write-json-str module-name) ");")
-                                                    :open-form (str "window.openForm(" (util/write-json-str form-name) ");")
-                                                    :print (str "window.printComponents(" (util/write-json-str print-id) "," (util/write-json-str print-key) ");"))
-                                                  "});"
-                                                  "});"
+                                                  (if (= action :run-client-tests)
+                                                    (let [token-json (util/write-json-str test-run-token)]
+                                                      (str "loadApp.then(function() { return Promise.all(loadAppAfter); })"
+                                                           ".then(function() { window.runClientTests(" token-json "); })"
+                                                           ".catch(function(err) { window.runClientTests(" token-json ", err); });"))
+                                                    (str "loadApp.then(function() { Promise.all(loadAppAfter).then(function() {"
+                                                         (condp = action
+                                                           :run-app (let [startup (or (:startup app-map) {:type "form" :module (:startup_form app-map)})]
+                                                                      (if (= "module" (:type startup))
+                                                                        (str "window.openMainModule(" (util/write-json-str (:module startup)) ");")
+                                                                        (str "window.openForm(" (util/write-json-str (:module startup)) ");")))
+                                                           :open-module (str "window.openMainModule(" (util/write-json-str module-name) ");")
+                                                           :open-form (str "window.openForm(" (util/write-json-str form-name) ");")
+                                                           :print (str "window.printComponents(" (util/write-json-str print-id) "," (util/write-json-str print-key) ");"))
+                                                         "});"
+                                                         "});"))
                                                   "});")})
                 (resp/header "Referrer-Policy" "no-referrer")
                 (resp/header "X-UA-Compatible" "IE=edge")
@@ -273,7 +282,8 @@
                 ; (resp/header "ETag" commit-id)
                 (resp/header "Access-Control-Expose-Headers" "X-Anvil-Cacheable")
                 (resp/set-cookie "anvil-test-cookie" true)
-                (#(if-not (contains? (:cookies req) (:shared conf/app-cookie-names))
+                (#(if (and (not= action :run-client-tests)
+                           (not (contains? (:cookies req) (:shared conf/app-cookie-names))))
                     (assoc-in % [:cookies (:shared conf/app-cookie-names)] (merge {:value     "x"
                                                                                    :max-age   2147483647
                                                                                    :domain    (:shared-cookie-domain @(:app-session req))
@@ -385,7 +395,8 @@
 
             method (.toUpperCase (name request-method))
 
-            _ (runtime-util/reload-anvil-cookies! app-session request)
+            _ (when-not (:client-test-run-id @app-session)
+                (runtime-util/reload-anvil-cookies! app-session request))
 
             ;; TODO: Work out how to get the path and method into session data that may have already been logged.
             [session alternate-session] (if cross-origin

@@ -301,8 +301,8 @@ describe("slot parsing and serialization", () => {
         expect(normalizeMultiline(serialized)).toBe(
             normalizeMultiline(`<div>
     <anvil-slot name="slot_1"></anvil-slot>
-</div>
-<anvil-component type="Button" name="button_1" prop:text="button_1"></anvil-component>`)
+    <anvil-component type="Button" name="button_1" prop:text="button_1"></anvil-component>
+</div>`)
         );
         expect(reparsedSlotDropzone).toBeDefined();
         expect(reparsedSlotDropzone).not.toBe("$dz_slot");
@@ -521,12 +521,10 @@ describe("slot parsing and serialization", () => {
 
         expect(result.structuralHtmlChanged).toBe(true);
         expect(result.html).toBe(`<div>
-  <div anvil:name="fragment_1">
-    <article>
-      <p>Intro</p>
-    </article>
+  <article anvil:name="fragment_1">
+    <p>Intro</p>
     <anvil-slot name="slot_1"></anvil-slot>
-  </div>
+  </article>
 </div>`);
         expect(parsed.slots?.slot_1).toBeDefined();
         expect(parsed.slots?.slot_1?.target).toEqual({ type: "container", name: "fragment_1" });
@@ -594,8 +592,8 @@ describe("slot parsing and serialization", () => {
         text
     </div>
     <anvil-slot name="foo"></anvil-slot>
-</div>
-<anvil-component type="Button" name="button_1" prop:text="button_1"></anvil-component>`)
+    <anvil-component type="Button" name="button_1" prop:text="button_1"></anvil-component>
+</div>`)
         );
         expect(parsed.slots?.slot_1).toBeDefined();
         expect(parsed.slots?.foo).toBeDefined();

@@ -1,7 +1,13 @@
+import * as parser from "@anvil-works/form-template-parser";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import * as parser from "../dist/index.js";
-import { BenchCase, PROMOTION_MODES, PROMOTION_OPTIONS, RAW_CASES, PromotionMode } from "./dom-promotion-bench-cases";
+import {
+    type BenchCase,
+    PROMOTION_MODES,
+    PROMOTION_OPTIONS,
+    type PromotionMode,
+    RAW_CASES,
+} from "./dom-promotion-bench-cases.ts";
 
 const OUTPUT_ROOT = resolve(
     "../..",
@@ -83,7 +89,9 @@ function toYaml(value: unknown, indent = 0): string {
             .join("\n");
     }
     if (value !== null && typeof value === "object") {
-        const entries = Object.entries(value as Record<string, unknown>).filter(([, entryValue]) => entryValue !== undefined);
+        const entries = Object.entries(value as Record<string, unknown>).filter(
+            ([, entryValue]) => entryValue !== undefined
+        );
         if (entries.length === 0) {
             return "{}";
         }

@@ -267,7 +267,10 @@
              (not (:can_depend dep-info))
              (do
                (log/warn (str "Permission denied loading dependency: " depending-app-id " " resolved-app-id " " git-version-spec))
-               (recur (assoc loaded-deps resolved-app-id (broken-dependency-entry dep-spec logical-dep-id "Permission denied")) dependency-versions dependency-graph config-overrides dep-order known-dependency-ids resolved-dependency-ids seen-assets more-deps-to-process))
+               (recur (assoc loaded-deps resolved-app-id
+                             (broken-dependency-entry dep-spec logical-dep-id
+                                                      "This app does not have permission to load one of its dependencies."))
+                      dependency-versions dependency-graph config-overrides dep-order known-dependency-ids resolved-dependency-ids seen-assets more-deps-to-process))
 
              ;; All good - load the app!
              :else

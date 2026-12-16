@@ -2,10 +2,10 @@
   (:require [anvil.html-form.raw :as raw]
             [anvil.html-form.parser :as parser]
             [anvil.html-form.shared
-             :refer [anvil-component? anvil-dropzone? append! attr
+             :refer [anvil-component? anvil-dropzone? anvil-template-tag? append! attr
                      get-single-root-element
                      is-generated-dropzone-name?
-                     json-literal? json-parseable? mutable-list
+                     json-literal? json-parseable? lower-tag-name mutable-list
                      mutable-list-value normalize-fragment-html render-element
                      serialize-node serialize-nodes-at-position state state-reset! state-swap!
                      string-list-value
@@ -215,7 +215,7 @@
             nodes (raw/child-nodes fragment)
             root (get-single-root-element nodes)]
         (cond
-          root
+          (and root (not (anvil-template-tag? root)))
           (serialize-nodes-at-position
             nodes
             (assoc position
@@ -376,20 +376,12 @@
   (get (:slots-by-target context) (target-key target)))
 
 (defn- slots-for-target-without-dropzone [context target]
-  ;; HtmlComponent omits layout_properties.dropzone for its implicit default
-  ;; dropzone, so only the default placeholder may receive these slots.
+  ;; HtmlComponent omits set_layout_properties.dropzone for its implicit default
+  ;; dropzone; these slots are emitted into an explicit "default" placeholder or
+  ;; appended when the target HTML has no explicit dropzones.
   (filterv (fn [[_ slot]]
              (not (seq (get-in slot [:set_layout_properties :dropzone]))))
            (slots-for-target context target)))
-
-(defn- unemitted-slots-with-dropzone-for-target [context target]
-  (let [emitted @(:emitted-slot-names context)]
-    (filterv (fn [[slot-name slot]]
-               (let [dropzone (get-in slot [:set_layout_properties :dropzone])]
-                 (and (not (contains? emitted (slot-name-value slot-name)))
-                      (string? dropzone)
-                      (seq dropzone))))
-             (slots-for-target context target))))
 
 (defn- slots-for-dropzone [context dropzone]
   (get (:slots-by-dropzone-id context) dropzone))
@@ -620,34 +612,46 @@
                                  replacement-state))
      (string-list-value parts))))
 
-(defn- replace-dropzones-result
-  ([html components] (replace-dropzones-result html components nil {:type "container" :name ""}))
-  ([html components context-or-slots target]
-   ;; Return both rewritten HTML and components that could not be placed. The
-   ;; caller appends those remaining components after the fragment content.
-   (if (empty? html)
-     {:html ""
-      :remaining components
-      :needs-reparse? false
-      :had-single-root-before-append? false}
-     (let [context (ensure-serializer-context context-or-slots)
-           fragment (raw/parse-fragment html)
-           nodes (raw/child-nodes fragment)
-           component-dropzones (components-by-dropzone components)
-           remaining-dropzones (state component-dropzones)
-           replacement-state {:context context
-                              :target target
-                              :indent-step (:indent-step context default-indent-step)
-                              :remaining-dropzones remaining-dropzones
-                              :replaced-dropzones (state #{})
-                              :slot-dropzones (set (keys (:slots-by-dropzone-id context)))
-                              :needs-reparse (:needs-reparse context)}]
-       {:html (serialize-replacement-nodes nodes "" false replacement-state)
-        :remaining (vec (mapcat second @remaining-dropzones))
-        :needs-reparse? @(:needs-reparse context)
-        :had-single-root-before-append? (some? (get-single-root-element nodes))}))))
+;; Block/landmark/list containers whose implicit default dropzone lives inside
+;; the element. Keep in sync with APPENDABLE_CONTAINER_TAGS in
+;; runtime/client/js/components/HtmlComponent.ts.
+;; Non-container single roots (e.g. <center>, <input>, <textarea>) append outside.
+(def ^:private appendable-container-tags
+  #{"article" "aside" "blockquote" "dd" "details" "div" "dl"
+    "fieldset" "figure" "footer" "form" "header" "hgroup" "li" "main"
+    "menu" "nav" "ol" "search" "section" "ul"})
 
-(defn- remaining-fragment-chunks [components slots context]
+(defn- appendable-container-element? [node]
+  (and (some? node)
+       (raw/element? node)
+       (contains? appendable-container-tags (lower-tag-name node))))
+
+(defn- has-explicit-dropzone? [nodes]
+  (boolean
+    (some (fn [node]
+            (when (and (raw/element? node) (not (raw/inert-element? node)))
+              (if (anvil-dropzone? node)
+                (let [name (dropzone-name node)]
+                  (and (boolean (seq name))
+                       (not (is-generated-dropzone-name? name))))
+                (has-explicit-dropzone? (raw/child-nodes node)))))
+          nodes)))
+
+(defn- render-single-root-nodes [nodes root inner-html]
+  (let [rendered-root (render-element (raw/tag-name root) (raw/attrs root) inner-html)]
+    (apply str (map (fn [node]
+                      (if (identical? node root)
+                        rendered-root
+                        (serialize-node node)))
+                    nodes))))
+
+(defn- append-chunks-to-inner-html [inner-html chunks]
+  (let [joined (str/join "\n" chunks)]
+    (if (seq (str/trim inner-html))
+      (str (str/replace inner-html #"\s+$" "") "\n" joined "\n")
+      (str "\n" joined "\n"))))
+
+(defn- remaining-fragment-chunks [components slots context indent]
   (let [components (vec components)
         slots (vec slots)
         component-count (count components)
@@ -663,46 +667,97 @@
                      chunk-count chunk-count]
                 (if (and (< slot-index slot-count)
                          (= index (:index (second (slots slot-index)) 0)))
-                  (let [[slot-name slot] (slots slot-index)]
-                    (append! chunks (serialize-slot slot-name slot false context))
+                  (let [[slot-name slot] (slots slot-index)
+                        html (serialize-slot slot-name slot false context)]
+                    (append! chunks (if (seq indent) (str indent html) html))
                     (recur (inc slot-index) (inc chunk-count)))
                   [slot-index chunk-count]))
               chunk-count (if (< index component-count)
                             (do
                               (append! chunks
-                                       (serialize-component-in-fragment (components index)
-                                                                        context
-                                                                        {:indent ""
-                                                                         :prepend-indent? (pos? chunk-count)}))
+                                       (serialize-component-in-fragment
+                                         (components index)
+                                         context
+                                         {:indent indent
+                                          :prepend-indent? (or (boolean (seq indent))
+                                                               (pos? chunk-count))}))
                               (inc chunk-count))
                             chunk-count)]
           (recur (inc index) (long slot-index) (long chunk-count)))))))
 
-(defn- fill-dropzones-and-append-remaining [html components context target]
-  (let [{filled-html :html
-         remaining :remaining
-         needs-reparse? :needs-reparse?
-         had-single-root-before-append? :had-single-root-before-append?}
-        (replace-dropzones-result html components context target)
-        remaining-slots (unemitted-slots-with-dropzone-for-target context target)
-        chunks (remaining-fragment-chunks remaining remaining-slots context)
-        appended? (seq chunks)
-        html (if appended?
-               (do
-                 (mark-needs-reparse! context)
-                 (if (seq filled-html)
-                   (str filled-html "\n" (str/join "\n" chunks))
-                   (str/join "\n" chunks)))
-               filled-html)]
-    {:html html
-     :appended? (boolean appended?)
-     :needs-reparse? (boolean (or needs-reparse? appended? @(:needs-reparse context)))
-     :had-single-root-before-append? had-single-root-before-append?}))
+(defn- unemitted-remaining-slots [context target explicit-dropzone?]
+  ;; Slots targeting an explicit dropzone that wasn't present in the HTML are
+  ;; always recovered. Implicit-default slots (no dropzone key) are only
+  ;; appended when the HTML has no explicit <anvil-dropzone> disabling the
+  ;; implicit default dropzone (matching HtmlComponent.enableDropMode).
+  (let [emitted @(:emitted-slot-names context)]
+    (filterv (fn [[slot-name slot]]
+               (let [dropzone (get-in slot [:set_layout_properties :dropzone])
+                     has-dropzone? (and (string? dropzone) (seq dropzone))]
+                 (and (not (contains? emitted (slot-name-value slot-name)))
+                      (or has-dropzone? (not explicit-dropzone?)))))
+             (slots-for-target context target))))
 
-(defn- replace-dropzones
-  ([html components] (:html (replace-dropzones-result html components nil {:type "container" :name ""})))
-  ([html components context-or-slots]
-   (:html (replace-dropzones-result html components context-or-slots {:type "container" :name ""}))))
+(defn- fill-dropzones-and-append-remaining [html components context target]
+  ;; Single-parse replacement + append: single-root container elements (div,
+  ;; section, article, ...) nest unplaced children/slots inside the root
+  ;; (matching runtime HtmlComponent.add_component and Designer dropzones),
+  ;; while non-container roots (e.g. <center>, <input>) append outside.
+  (let [indent-step (:indent-step context default-indent-step)]
+    (if (empty? html)
+      (let [remaining (vec components)
+            remaining-slots (unemitted-remaining-slots context target false)
+            chunks (remaining-fragment-chunks remaining remaining-slots context "")
+            appended? (boolean (seq chunks))]
+        (when appended? (mark-needs-reparse! context))
+        {:html (str/join "\n" chunks)
+         :appended-outside-single-root? false
+         :needs-reparse? (boolean (or appended? @(:needs-reparse context)))})
+      (let [fragment (raw/parse-fragment html)
+            nodes (vec (raw/child-nodes fragment))
+            single-root (get-single-root-element nodes)
+            append-inside? (appendable-container-element? single-root)
+            explicit-dropzone? (has-explicit-dropzone? nodes)
+            component-dropzones (components-by-dropzone components)
+            remaining-dropzones (state component-dropzones)
+            replacement-state {:context context
+                               :target target
+                               :indent-step indent-step
+                               :remaining-dropzones remaining-dropzones
+                               :replaced-dropzones (state #{})
+                               :slot-dropzones (set (keys (:slots-by-dropzone-id context)))
+                               :needs-reparse (:needs-reparse context)}
+            filled (if append-inside?
+                     (serialize-replacement-nodes (raw/child-nodes single-root) indent-step false replacement-state)
+                     (serialize-replacement-nodes nodes "" false replacement-state))
+            remaining (vec (mapcat second @remaining-dropzones))
+            remaining-slots (unemitted-remaining-slots context target explicit-dropzone?)
+            chunks (when (or (seq remaining) (seq remaining-slots))
+                     (remaining-fragment-chunks remaining
+                                                remaining-slots
+                                                context
+                                                (if append-inside? indent-step "")))
+            appended? (boolean (seq chunks))
+            result-html (cond
+                          append-inside?
+                          (render-single-root-nodes
+                            nodes
+                            single-root
+                            (if appended?
+                              (append-chunks-to-inner-html filled chunks)
+                              filled))
+
+                          appended?
+                          (if (seq filled)
+                            (str filled "\n" (str/join "\n" chunks))
+                            (str/join "\n" chunks))
+
+                          :else
+                          filled)]
+        (when appended? (mark-needs-reparse! context))
+        {:html result-html
+         :appended-outside-single-root? (boolean (and appended? (not append-inside?) (some? single-root)))
+         :needs-reparse? (boolean (or appended? @(:needs-reparse context)))}))))
 
 (defn- fragment-metadata-attrs
   ([component] (fragment-metadata-attrs component false false))
@@ -990,9 +1045,8 @@
                                   (str "\n" (str/join "\n" children) "\n")
                                   "")))
         :needs-reparse? false
-        :appended? false
-        :had-single-root-before-append? false}
-       (let [{:keys [html appended? needs-reparse? had-single-root-before-append?]}
+        :appended-outside-single-root? false}
+       (let [{:keys [html appended-outside-single-root? needs-reparse?]}
              (fill-dropzones-and-append-remaining
                (or (get-in parsed [:container :properties :html]) "")
                (:components parsed)
@@ -1003,20 +1057,18 @@
              ;; add it again as wrapper metadata before the reparse sync.
              container (if (and (allow-reparse? options)
                                 (extract-root-styling? options)
-                                appended?
-                                had-single-root-before-append?)
+                                appended-outside-single-root?)
                          (without-root-styling (:container parsed))
                          (:container parsed))]
          {:html (add-container-metadata (normalize-fragment-html html) container context)
           :needs-reparse? (boolean needs-reparse?)
-          :appended? appended?
-          :had-single-root-before-append? had-single-root-before-append?})))))
+          :appended-outside-single-root? appended-outside-single-root?})))))
 
-(defn- merge-reparsed-container-metadata [reparsed original-container appended? had-single-root-before-append?]
+(defn- merge-reparsed-container-metadata [reparsed original-container appended-outside-single-root?]
   (if-not original-container
     reparsed
     (let [other-props (dissoc (:properties original-container) :html)
-          other-props (if (and appended? had-single-root-before-append?)
+          other-props (if appended-outside-single-root?
                         (dissoc other-props :classes :style)
                         other-props)
           container (cond-> (:container reparsed)
@@ -1040,15 +1092,14 @@
          clean-initial #(assoc initial :structural-html-changed? false)]
      (if (and (allow-reparse? options) needs-reparse?)
        (try
-         (let [{:keys [html appended? had-single-root-before-append?]}
+         (let [{:keys [html appended-outside-single-root?]}
                (serialize-form-container-initial-result parsed (reparse-initial-options options))
                reparsed (parser/parse-serialized-html html (parser-options options))]
            (if (:container reparsed)
              (let [reparsed (merge-reparsed-container-metadata
                               reparsed
                               (:container parsed)
-                              appended?
-                              had-single-root-before-append?)
+                              appended-outside-single-root?)
                    serialized (serialize-form-container
                                 reparsed
                                 (clean-serialize-options options))]

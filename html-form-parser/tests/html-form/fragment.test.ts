@@ -810,4 +810,196 @@ describe("anvil: attribute support", () => {
         expect(parsed.container.properties?.html).toContain("anvil:dom-node");
         expect(parsed.container.properties?.html).toContain("<button");
     });
+
+    it("serializes implicit-default children inside an empty promoted child HtmlComponent", () => {
+        const html = `<main>
+    <div anvil:name="task_list" class="task-list"></div>
+</main>`;
+        const parsed = parseContainerForm(html, "HtmlComponent", { domNodePromotion: "all" });
+        const taskList = parsed.components?.find((c) => c.name === "task_list");
+        expect(taskList).toBeDefined();
+
+        taskList!.components = [
+            {
+                type: "Button",
+                name: "button_1",
+                properties: { text: "Add" },
+                layout_properties: {},
+            },
+        ];
+
+        const serialized = serializeFormContainer(parsed, { parserOptions: { domNodePromotion: "all" } });
+        expect(normalizeMultiline(serialized)).toBe(
+            normalizeMultiline(`<main>
+    <div class="task-list" anvil:name="task_list">
+        <anvil-component type="Button" name="button_1" prop:text="Add"></anvil-component>
+    </div>
+</main>`)
+        );
+    });
+
+    it("preserves multiline attributes, slots, and void-element fallbacks for empty promoted HtmlComponents", () => {
+        const html = `<main>
+    <div anvil:name="task_list"></div>
+    <input anvil:name="field" type="text">
+</main>`;
+        const parsed = parseContainerForm(html, "HtmlComponent", { domNodePromotion: "annotated" });
+        const taskList = parsed.components?.find((c) => c.name === "task_list");
+        const field = parsed.components?.find((c) => c.name === "field");
+        expect(taskList).toBeDefined();
+        expect(field).toBeDefined();
+
+        taskList!.components = [
+            {
+                type: "TextArea",
+                name: "notes",
+                properties: { text: "line1\nline2" },
+                layout_properties: {},
+            },
+        ];
+        parsed.slots = {
+            body: {
+                target: { type: "container", name: "task_list" },
+                index: 0,
+                set_layout_properties: {},
+            },
+        };
+        field!.components = [
+            {
+                type: "Button",
+                name: "after_void",
+                properties: { text: "Go" },
+                layout_properties: {},
+            },
+        ];
+
+        const serialized = serializeFormContainer(parsed, { parserOptions: { domNodePromotion: "annotated" } });
+        expect(normalizeMultiline(serialized)).toBe(
+            normalizeMultiline(`<main>
+    <div anvil:name="task_list">
+        <anvil-slot name="body"></anvil-slot>
+        <anvil-component type="TextArea" name="notes" prop:text="line1
+line2"></anvil-component>
+    </div>
+    <div anvil:name="field">
+        <input type="text" />
+        <anvil-component type="Button" name="after_void" prop:text="Go"></anvil-component>
+    </div>
+</main>`)
+        );
+    });
+
+    it("wraps a single dropped component or slot inside a blank child HtmlComponent instead of stamping anvil:name onto it", () => {
+        const parsed: ParsedFormYaml = {
+            container: {
+                type: "HtmlComponent",
+                properties: {
+                    html: `<main>
+    <anvil-dropzone name="$dz_0"></anvil-dropzone>
+</main>`,
+                },
+            },
+            components: [
+                {
+                    type: "HtmlComponent",
+                    name: "empty_child",
+                    properties: { html: "" },
+                    layout_properties: { dropzone: "$dz_0" },
+                    components: [
+                        {
+                            type: "Button",
+                            name: "button_1",
+                            properties: { text: "Click" },
+                            layout_properties: {},
+                        },
+                    ],
+                },
+                {
+                    type: "HtmlComponent",
+                    name: "slot_child",
+                    properties: { html: "" },
+                    layout_properties: { dropzone: "$dz_0" },
+                    components: [],
+                },
+            ],
+            slots: {
+                slot_1: {
+                    target: { type: "container", name: "slot_child" },
+                    index: 0,
+                    set_layout_properties: {},
+                },
+            },
+        };
+
+        const serialized = serializeFormContainer(parsed, {
+            allowReparse: true,
+            parserOptions: { domNodePromotion: "annotated" },
+        });
+        expect(normalizeMultiline(serialized)).toBe(
+            normalizeMultiline(`<main>
+    <div anvil:name="empty_child">
+        <anvil-component type="Button" name="button_1" prop:text="Click"></anvil-component>
+    </div>
+    <div anvil:name="slot_child">
+        <anvil-slot name="slot_1"></anvil-slot>
+    </div>
+</main>`)
+        );
+        expect(parsed.components?.map((c) => c.name)).toEqual(["empty_child", "slot_child"]);
+    });
+
+    it("appends after a non-container blank <center> root and strips mirrored root styling on reparse", () => {
+        const html = `<center style="font-style:italic; color:#888; margin: 3em;">(Edit this HTML in the HTML pane)</center>`;
+        const parsed = parseContainerForm(html, "HtmlComponent", { extractRootStyling: true });
+        parsed.components = [
+            {
+                type: "Button",
+                name: "button_1",
+                properties: { text: "Go" },
+                layout_properties: {},
+            },
+        ];
+        parsed.slots = {
+            extra: {
+                target: { type: "container", name: "" },
+                index: 1,
+                set_layout_properties: {},
+            },
+        };
+
+        const serialized = serializeFormContainer(parsed, {
+            allowReparse: true,
+            parserOptions: { extractRootStyling: true },
+        });
+        expect(normalizeMultiline(serialized)).toBe(
+            normalizeMultiline(`<center style="font-style:italic; color:#888; margin: 3em;">(Edit this HTML in the HTML pane)</center>
+<anvil-component type="Button" name="button_1" prop:text="Go"></anvil-component>
+<anvil-slot name="extra"></anvil-slot>`)
+        );
+        expect(parsed.container.properties?.style).toBeUndefined();
+    });
+
+    it("ignores nameless <anvil-dropzone> elements when deciding whether implicit-default slots append", () => {
+        const parsed: ParsedFormYaml = {
+            container: {
+                type: "HtmlComponent",
+                properties: { html: `<div><anvil-dropzone></anvil-dropzone></div>` },
+            },
+            components: [],
+            slots: {
+                body: {
+                    target: { type: "container", name: "" },
+                    index: 0,
+                    set_layout_properties: {},
+                },
+            },
+        };
+
+        const serialized = serializeFormContainer(parsed);
+        expect(normalizeMultiline(serialized)).toBe(
+            normalizeMultiline(`<div><anvil-dropzone></anvil-dropzone>
+    <anvil-slot name="body"></anvil-slot>
+</div>`)
+        );
+    });
 });

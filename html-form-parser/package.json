@@ -27,10 +27,10 @@
     "test": "pnpm test:jvm && pnpm test:js",
     "test:jvm": "lein test anvil.html-form.fixtures-test",
     "test:js": "rstest test",
-    "bench": "tsx scripts/bench.ts",
-    "bench:cljs": "tsx scripts/bench.ts",
+    "bench": "node scripts/bench.ts",
+    "bench:cljs": "node scripts/bench.ts",
     "bench:jvm": "lein with-profile +bench run -m anvil.html-form.bench",
-    "generate-runtime-bench-fixtures": "tsx scripts/generate-runtime-bench-fixtures.ts",
+    "generate-runtime-bench-fixtures": "node scripts/generate-runtime-bench-fixtures.ts",
     "prepublishOnly": "pnpm build"
   },
   "dependencies": {
@@ -40,7 +40,6 @@
   },
   "devDependencies": {
     "@rstest/core": "^0.6.2",
-    "shadow-cljs": "^3.2.1",
-    "tsx": "^4.20.5"
+    "shadow-cljs": "^3.2.1"
   }
 }

@@ -34,7 +34,7 @@ export interface OutstandingMedia {
         content: Blob[];
         name: string;
         complete?: boolean;
-        error?: { type: string; message: string } | boolean;
+        error?: { type: string; message: string };
     };
 }
 
@@ -70,7 +70,6 @@ export const reloadEnvOnNextCall = () => {
     requestReloadEnvOnNextCall = true;
 };
 
-let heartbeatTimeout: number | undefined;
 let heartbeatCount = 0;
 
 export const registerServerCallSuspension = (s: Suspension<{ serverRequestId: string }>) => {
@@ -84,34 +83,11 @@ export const setModifyOutgoingServerCall = (handler: (call: any) => void) => {
     modifyOutgoingServerCall = handler;
 };
 
-async function heartbeat() {
-    try {
-        await trySend({
-            type: "CALL",
-            id: "client-keepalive-" + heartbeatCount++,
-            command: "anvil.private.echo",
-            args: ["keep-alive"],
-            kwargs: {},
-        });
-    } catch {
-        // pass
-    }
-
-    heartbeatTimeout = undefined;
-    if (getNumOutstandingRequests() > 0) {
-        heartbeatTimeout = setTimeout(heartbeat, 30000);
-    }
-}
-
 export const incHeartbeatCount = () => heartbeatCount++;
 
 export function deleteOutstandingRequest(requestId: string) {
     delete outstandingRequests[requestId];
     delete requestSuspensions[requestId];
-    if (Object.keys(outstandingRequests).length == 0) {
-        clearTimeout(heartbeatTimeout);
-        heartbeatTimeout = undefined;
-    }
 }
 
 export function createRequestTemplate(
@@ -327,10 +303,6 @@ async function makeRequest(
     await trySend(call, null, sendProfile, request);
 
     sendProfile.end();
-
-    if (!heartbeatTimeout) {
-        heartbeatTimeout = setTimeout(heartbeat, 30000);
-    }
 
     let blobProfile;
 

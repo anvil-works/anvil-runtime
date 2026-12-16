@@ -347,6 +347,11 @@ const DatePickerFactory = (pyModule: PyModMap) => {
                     }
                 });
                 self._anvil.dateRangePicker = null;
+                self._anvil.pageEvents = {
+                    remove() {
+                        self._anvil.dateRangePicker?.hide();
+                    },
+                };
 
                 updatePicker(self);
             });

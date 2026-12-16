@@ -1,8 +1,9 @@
 (ns anvil.html-form.parser
   (:require [anvil.html-form.raw :as raw]
             [anvil.html-form.shared
+             :as shared
              :refer [anvil-block? anvil-component? anvil-dropzone? anvil-form?
-                     anvil-slot? append! append-all! attr bind-prefix
+                     anvil-slot? anvil-template-tag? append! append-all! attr bind-prefix
                      call-generator container-types create-context
                      ensure-dom-node-attribute normalize-dom-node-attrs
                      format-attribute
@@ -192,13 +193,9 @@
 (defn- warnings? [options]
   (true? (:warnings options)))
 
-(def anvil-template-tags
-  #{"anvil-block" "anvil-component" "anvil-dropzone" "anvil-form" "anvil-slot"})
+(def anvil-template-tags shared/anvil-template-tags)
 
 (def supported-dom-anvil-events #{"show" "hide"})
-
-(defn- anvil-template-tag? [element]
-  (contains? anvil-template-tags (lower-tag-name element)))
 
 (defn- anvil-component-attribute? [attr-name]
   (or (str/starts-with? attr-name "bind:")

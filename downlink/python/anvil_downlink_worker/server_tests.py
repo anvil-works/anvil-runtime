@@ -1,6 +1,7 @@
 from __future__ import absolute_import
 import base64
 import io
+import linecache
 import os
 import posixpath
 import shutil
@@ -9,6 +10,8 @@ import tempfile
 import time
 import traceback
 from contextlib import contextmanager
+
+from anvil._server import AnvilWrappedError
 
 try:
     import pytest
@@ -102,6 +105,142 @@ def _traceback_from(exc, path):
     while tb is not None and os.path.realpath(tb.tb_frame.f_code.co_filename) != os.path.realpath(path):
         tb = tb.tb_next
     return "".join(traceback.format_exception(type(exc), exc, tb))
+
+
+def _remote_trace_frames(error_obj):
+    frames = []
+    trace = error_obj.get("trace")
+    if not isinstance(trace, (list, tuple)):
+        return frames
+    for entry in trace:
+        if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+            continue
+        filename, lineno = entry[0], entry[1]
+        if (isinstance(filename, str) and filename and filename != "<rpc>"
+                and isinstance(lineno, int) and not isinstance(lineno, bool) and lineno > 0):
+            frames.append((filename, lineno))
+    return frames
+
+
+def _app_source_line(filename, lineno):
+    """Return a source line for app code registered by SimpleLoader, without reading local disk."""
+    # Read linecache.cache directly instead of linecache.getline() so a remote/Uplink filename
+    # cannot trigger open() against the test worker's local filesystem.
+    # CPython's linecache.cache holds three entry shapes:
+    #   - (size, None, lines, filename): in-memory app code registered by SimpleLoader._register_source
+    #   - (size, float_mtime, lines, fullname): files loaded from the worker's disk
+    #   - (getlines_fn,): 1-tuple deferred entries from linecache.lazycache()
+    entry = linecache.cache.get(filename)
+    if not entry or len(entry) != 4:
+        return ""
+    _, mtime, lines, _ = entry
+    if mtime is not None:
+        return ""
+    return lines[lineno - 1].strip() if 1 <= lineno <= len(lines) else ""
+
+
+def _exception_error_obj(exc):
+    """Return the RPC error_obj stored on an Anvil exception without invoking user descriptors."""
+    # Belt-and-braces: pytest_exception_interact runs on every failing test, not just RPC failures.
+    # Reading __dict__ via object.__getattribute__ avoids invoking custom @property or __getattr__
+    # hooks on unrelated user exceptions, which would otherwise abort pytest with INTERNAL_ERROR.
+    try:
+        exc_dict = object.__getattribute__(exc, "__dict__")
+    except AttributeError:
+        return None
+    if not isinstance(exc_dict, dict):
+        return None
+    # Augmented, portable, and MaybeWrappedError exceptions store the payload on _anvil_error_obj;
+    # AnvilWrappedError stores it on error_obj.
+    if "_anvil_error_obj" in exc_dict:
+        return exc_dict["_anvil_error_obj"]
+    if isinstance(exc, AnvilWrappedError):
+        return exc_dict.get("error_obj")
+    return None
+
+
+def _remote_traceback(exc):
+    """Formatted server-side traceback carried on an anvil.server.call() exception, or None."""
+    seen = set()
+    # Walk BaseException (not just Exception) so pytest.fail() wrapping an RPC error still finds it.
+    while isinstance(exc, BaseException) and id(exc) not in seen:
+        seen.add(id(exc))
+        error_obj = _exception_error_obj(exc)
+        if isinstance(error_obj, dict):
+            frames = _remote_trace_frames(error_obj)
+            if frames:
+                # Server traces are innermost-first; reverse to match standard Python/pytest tracebacks.
+                lines = []
+                for filename, lineno in reversed(frames):
+                    lines.append('  File "%s", line %d' % (filename, lineno))
+                    source_line = _app_source_line(filename, lineno)
+                    if source_line:
+                        lines.append("    %s" % source_line)
+                error_type = error_obj.get("type")
+                message = error_obj.get("message")
+                if error_type and message:
+                    lines.append("%s: %s" % (error_type, message))
+                elif error_type:
+                    lines.append(str(error_type))
+                elif message:
+                    lines.append(str(message))
+                return "\n".join(lines)
+        cause = getattr(exc, "__cause__", None)
+        if cause is not None:
+            exc = cause
+        elif getattr(exc, "__suppress_context__", False):
+            # Respect `raise NewError() from None`, matching Python's own traceback display.
+            return None
+        else:
+            exc = getattr(exc, "__context__", None)
+    return None
+
+
+def _truncate_long_lines(text, max_line_len=1000):
+    lines = []
+    for line in text.splitlines():
+        if len(line) > max_line_len:
+            line = line[:max_line_len] + " [...%d characters truncated]" % (len(line) - max_line_len)
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _fit_traceback(text, limit):
+    """Fit `text` within `limit`, shortening overlong lines first and keeping head and tail if still too long."""
+    if len(text) <= limit:
+        return text
+    text = _truncate_long_lines(text)
+    if len(text) <= limit:
+        return text
+    marker = "\n[...%d characters truncated]\n"
+    budget = max(0, limit - len(marker % len(text)))
+    tail_budget = min(budget // 4, 4096)
+    head_budget = budget - tail_budget
+    tail = text[len(text) - tail_budget:] if tail_budget else ""
+    nl = tail.find("\n")
+    if nl != -1:
+        tail = tail[nl + 1:]
+    head = text[:head_budget]
+    omitted = len(text) - len(head) - len(tail)
+    trimmed = head + (marker % omitted) + tail
+    return trimmed[:limit]
+
+
+def _append_remote_traceback(traceback_text, remote_tb):
+    if not remote_tb:
+        return traceback_text
+    section = "Server traceback:\n" + remote_tb
+    local = (traceback_text or "").rstrip("\n")
+    if not local:
+        return _fit_traceback(section, MAX_TEXT_LENGTH)
+    sep = "\n\n"
+    if len(local) + len(sep) + len(section) <= MAX_TEXT_LENGTH:
+        return local + sep + section
+    # Reserve space for both the local test frames and the server frames within MAX_TEXT_LENGTH.
+    remote_limit = max(MAX_TEXT_LENGTH // 2, MAX_TEXT_LENGTH - len(local) - len(sep))
+    section = _fit_traceback(section, remote_limit)
+    local = _fit_traceback(local, MAX_TEXT_LENGTH - len(sep) - len(section))
+    return local + sep + section
 
 
 def _exit_code_name(exit_code):
@@ -219,6 +358,21 @@ class ProgressPlugin(object):
             report._anvil_exception = _exception_summary(cause)
         else:
             report._anvil_exception = (call.excinfo.typename, _first_line(call.excinfo.exconly(tryshort=True)))
+        remote_tb = _remote_traceback(exc)
+        if remote_tb:
+            # Snapshot local_tb before addsection() mutates report.longrepr (longreprtext renders on
+            # demand), so we can fall back to budgeted truncation if the combined text exceeds 64 KiB.
+            local_tb = report.longreprtext
+            if hasattr(report.longrepr, "addsection"):
+                # Mutates report.longrepr in place so pytest's terminal summary (stdout) also shows it.
+                report.longrepr.addsection("Server traceback", remote_tb)
+                combined = report.longreprtext
+                report._anvil_traceback = (
+                    combined if len(combined) <= MAX_TEXT_LENGTH
+                    else _append_remote_traceback(local_tb, remote_tb)
+                )
+            else:
+                report._anvil_traceback = _append_remote_traceback(local_tb, remote_tb)
 
     def pytest_collectreport(self, report):
         if report.failed:
@@ -290,7 +444,8 @@ class ProgressPlugin(object):
         # in conftest.py. It then ends the session with INTERNAL_ERROR.
         if self._error is None:
             exception_type, message = _exception_summary(excinfo.value)
-            self._error = _error(message, type=exception_type, traceback=str(excrepr))
+            tb = _append_remote_traceback(str(excrepr), _remote_traceback(excinfo.value))
+            self._error = _error(message, type=exception_type, traceback=tb)
 
     # Helpers
 
@@ -305,8 +460,9 @@ class ProgressPlugin(object):
             # The original error, eg a SyntaxError. The path is relative to the directory pytest runs in.
             cause, path = exc.__cause__, str(exc.path)
             exception_type, message = _exception_summary(cause)
+            tb = _append_remote_traceback(_traceback_from(cause, path), _remote_traceback(cause))
             self._error = _error("%s: %s" % (os.path.relpath(path), message), type=exception_type,
-                                 traceback=_traceback_from(cause, path))
+                                 traceback=tb)
 
     def _deselect_by_targets(self, config, items):
         """Deselects the tests that none of the run's test targets select, with pytest's errors for bad targets"""
@@ -333,7 +489,10 @@ class ProgressPlugin(object):
             # No exception
             crash = getattr(report.longrepr, "reprcrash", None)
             message = _first_line(crash.message if crash else report.longreprtext)
-        return _error(message, type=exception_type, traceback=report.longreprtext, **fields)
+        traceback_text = getattr(report, "_anvil_traceback", None)
+        if traceback_text is None:
+            traceback_text = report.longreprtext
+        return _error(message, type=exception_type, traceback=traceback_text, **fields)
 
     def _category(self, report):
         # The same classification pytest's terminal summary uses ("" for a passing setup/teardown)

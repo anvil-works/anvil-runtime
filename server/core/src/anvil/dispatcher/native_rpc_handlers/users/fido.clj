@@ -6,6 +6,7 @@
             [crypto.random :as random]
             [anvil.runtime.secrets :as secrets]
             [anvil.dispatcher.native-rpc-handlers.users.util :as users-util]
+            [anvil.dispatcher.native-rpc-handlers.users.audit :as audit]
             [clojure.tools.logging :as log]
             [anvil.dispatcher.core :as dispatcher])
   (:import (com.webauthn4j.data.client.challenge DefaultChallenge)
@@ -82,14 +83,18 @@
     (secrets/encrypt-str-with-global-key :u (String. ^bytes (b64/encode attestation-object-bytes)))))
 
 (defn begin-fido-assertion [_kwargs email password]
-  (let [{:keys [table_id]} (users-util/get-user-props)
-        user-row (users-util/table-get-from-email-check-enabled-and-validate table_id (.trim ^String (or email "")))]
+  (let [{:keys [table_id] :as user-props} (users-util/get-user-props)
+        email (.trim ^String (or email ""))
+        user-row (users-util/table-get-from-email-check-enabled-and-validate table_id email)]
 
-    (when-not password
-      (throw+ {:anvil/server-error "No password provided" :type "anvil.users.AuthenticationFailed"}))
-    (let [pw-hash (when user-row (users-util/get-in-user-row user-row "password_hash"))]
-      (when-not (anvil.util/bcrypt-checkpw password pw-hash)
-        (throw+ {:anvil/server-error "Incorrect password" :type "anvil.users.AuthenticationFailed"})))
+    (audit/call-recording-failure
+      user-props "login_failed" email
+      #(do
+         (when-not password
+           (throw+ {:anvil/server-error "No password provided" :type "anvil.users.AuthenticationFailed"}))
+         (let [pw-hash (when user-row (users-util/get-in-user-row user-row "password_hash"))]
+           (when-not (anvil.util/bcrypt-checkpw password pw-hash)
+             (throw+ {:anvil/server-error "Incorrect password" :type "anvil.users.AuthenticationFailed"})))))
 
     (let [challenge (String. ^bytes (b64/encode (random/bytes 32)))]
       (swap! util/*session-state* assoc-in [:users :fido-assertion-challenge] challenge)

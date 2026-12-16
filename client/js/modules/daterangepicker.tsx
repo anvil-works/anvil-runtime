@@ -37,6 +37,7 @@ class DateRangePicker {
     private maxDate: Date | null = null;
     private options: Required<DateRangePickerOptions>;
     private isShowing = false;
+    private outsideClickTimeout: ReturnType<typeof setTimeout> | undefined;
     private calendar: CalendarData = {} as CalendarData;
     private callback: (date: Date | null) => void;
 
@@ -166,8 +167,6 @@ class DateRangePicker {
             this.elements.buttons.style.display = "none";
         }
         this.container.style.display = "none";
-
-        document.body.appendChild(this.container);
     }
 
     // Ranges UI not used
@@ -320,10 +319,7 @@ class DateRangePicker {
         } else {
             this.element.value = "";
         }
-        if (!this.isShowing) return;
-        this.container.style.display = "none";
-        this.isShowing = false;
-        this.removeGlobalListeners();
+        this.hide();
     }
 
     private monthOrYearChanged(e: Event): void {
@@ -435,6 +431,8 @@ class DateRangePicker {
         }
 
         this.updateView();
+        // Hidden calendars must not root their input's form through DOM event listeners.
+        document.body.appendChild(this.container);
         this.container.style.display = "block";
         this.move();
         this.addGlobalListeners();
@@ -445,6 +443,7 @@ class DateRangePicker {
         this.isShowing = false;
 
         this.container.style.display = "none";
+        this.container.remove();
         this.removeGlobalListeners();
     }
 
@@ -808,7 +807,8 @@ class DateRangePicker {
 
     private addGlobalListeners(): void {
         // Add outside click handler
-        setTimeout(() => {
+        this.outsideClickTimeout = setTimeout(() => {
+            this.outsideClickTimeout = undefined;
             document.addEventListener("mousedown", this.outsideClickHandler);
         }, 0);
 
@@ -819,6 +819,8 @@ class DateRangePicker {
     }
 
     private removeGlobalListeners(): void {
+        clearTimeout(this.outsideClickTimeout);
+        this.outsideClickTimeout = undefined;
         document.removeEventListener("mousedown", this.outsideClickHandler);
         window.removeEventListener("resize", this.handleWindowReposition);
         window.removeEventListener("scroll", this.handleWindowReposition, true);

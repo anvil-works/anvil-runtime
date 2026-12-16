@@ -22,7 +22,8 @@
             [anvil.runtime.conf :as runtime-conf]
             [clojure.tools.logging :as log]
             [anvil.dispatcher.native-rpc-handlers.users.util :as user-util :refer [record-login-failure!]]
-            [anvil.runtime.tables.util :as table-v1-util]
+            [anvil.dispatcher.native-rpc-handlers.users.audit :as audit]
+            [anvil.runtime.tables.util :as table-v1-util :refer [db]]
             [anvil.runtime.tables.rpc :as table-v1-rpc]
             [anvil.runtime.tables.v2.util :as table-util]
             [anvil.runtime.tables.v2.basic-ops :as table-basic-ops]
@@ -107,11 +108,16 @@
 
 (defn logout [{:keys [invalidate_client_objects] :as _kws}]
   (when invalidate_client_objects (rpc-util/invalidate-client-objects!))
-  (let [user-props (user-util/get-user-props)]
+  (let [user-props (user-util/get-user-props)
+        token-hash (get-remember-me-token-hash-from-cookie user-props)
+        ;; Looked up before the session and remember-me token that identify the user are removed.
+        audited-user-row (audit/user-row-being-logged-out user-props token-hash)]
     (remove-login-session-data)
-    (when-let [token-hash (get-remember-me-token-hash-from-cookie user-props)]
+    (when token-hash
       (remove-remember-me-cookie user-props)
-      (remove-remember-me-token-hash user-props token-hash)))
+      (remove-remember-me-token-hash user-props token-hash))
+    (when audited-user-row
+      (audit/record-event! user-props "logout" (user-util/get-in-user-row audited-user-row :email))))
   nil)
 
 
@@ -198,6 +204,8 @@
     ;; false-y value means we didn't do the update
     (when-not (set-remember-me-cookie-and-update-row user-props user-row updates remember?)
       (user-util/update-user-row-creating-cols-as-necessary user-row updates))
+    ;; Signup logs in inside its transaction, which can be retried or rolled back.
+    (anvil-util/call-when-committed (db) #(audit/record-event! user-props "login" (user-util/get-in-user-row user-row :email)))
     ;; TODO check is this ok - we won't have the updates here
     user-row))
 
@@ -237,7 +245,9 @@
   (let [{:keys [table_id] :as user-props} (user-util/get-user-props)
         v1-id-str (or (get-in @rpc-util/*session-state* [:users :logged-in-id]) (get-in @rpc-util/*session-state* [:users :mfa-reset-user-id]))
         user-row (user-util/table-get-row-by-id table_id v1-id-str)]
-    (check-password-hash user-row password)
+    (audit/call-recording-failure
+      user-props "mfa_method_add_failed" (user-util/get-in-user-row user-row :email)
+      #(check-password-hash user-row password))
     (swap! rpc-util/*session-state* assoc-in [:users :mfa-reset-user-id] nil)
     ;; Add the new MFA method to the end of the list, or to a new list if clear-existing is True
     (let [mfa-methods (if clear-existing [] (user-util/get-in-user-row user-row :mfa))
@@ -249,15 +259,19 @@
               (throw+ {:anvil/server-error "MFA method already exists" :type "anvil.users.AuthenticationFailed"}))
           new-mfa-methods (vec (conj mfa-methods mfa-method))]
       (user-util/update-user-row-creating-cols-as-necessary user-row {:mfa new-mfa-methods})
+      (audit/record-event! user-props (if clear-existing "mfa_methods_replaced" "mfa_method_added")
+                           (user-util/get-in-user-row user-row :email) {:mfa_type mfa-type})
       new-mfa-methods)))
 
 (defn get-available-mfa-types [_kws email password]
-  (let [{:keys [table_id]} (user-util/get-user-props)
+  (let [{:keys [table_id] :as user-props} (user-util/get-user-props)
         email (.trim ^String (or email ""))
         user-row (user-util/table-get-from-email-check-enabled-and-validate table_id email)
         pw-hash (user-util/get-in-user-row user-row :password_hash)]
     (if-not (anvil.util/bcrypt-checkpw password pw-hash)
-      []
+      (do
+        (audit/record-event! user-props "login_failed" email {:reason "Incorrect password"})
+        [])
       (map :type (user-util/get-in-user-row user-row :mfa [])))))
 
 
@@ -388,12 +402,15 @@
     (try
       (let [{:keys [table_id] :as user-props} (user-util/get-user-props)
             _ (check-can-use-email user-props)
-            user-row (user-util/table-get-from-email-check-enabled-and-validate table_id (.trim ^String (or email "")) fetch-spec)]
-        (check-confirmed-email user-props user-row)
-        (check-password-failures user-props user-row)
-        (check-password user-props user-row password)
-        (check-mfa mfa user-props user-row email partial-logged-in-id)
-        (login! user-row remember))
+            trimmed-email (.trim ^String (or email ""))]
+        (audit/call-recording-login-failure
+          user-props trimmed-email
+          #(let [user-row (user-util/table-get-from-email-check-enabled-and-validate table_id trimmed-email fetch-spec)]
+             (check-confirmed-email user-props user-row)
+             (check-password-failures user-props user-row)
+             (check-password user-props user-row password)
+             (check-mfa mfa user-props user-row email partial-logged-in-id)
+             (login! user-row remember))))
       (finally
         ;; No matter what happens, set the partially-logged-in user ID or clear it explicitly.
         (if-let [partial-logged-in-id @partial-logged-in-id]
@@ -404,6 +421,12 @@
 (defn generate-email-link-token [_kwargs email type]
   (let [token (str email "#" rpc-util/*app-id* "#" (System/currentTimeMillis) "#" type)]
     (secrets/encrypt-str-with-global-key :ut token)))
+
+(defn- generate-email-link-token-rpc [kwargs email type]
+  ;; A token for any email logs in as, or resets the password of, that user, so only server code may mint one.
+  ;; Internal callers that send emails call generate-email-link-token directly, even while serving a client request.
+  (rpc-util/require-server! "generate an email link token")
+  (generate-email-link-token kwargs email type))
 
 
 (defn- parse-decrypted-token [decrypted-token]
@@ -431,14 +454,22 @@
             rpc-util/*rpc-print* #(log/info "Token login output:" %&)]
 
     (when-let [{:keys [email token-type] :as decrypted-token} (get-decrypted-token token)]
-      (let [{:keys [table_id use_token]} (user-util/get-user-props)
-            user-row (user-util/table-get-from-email-check-enabled-and-validate table_id email fetch-spec)]
-        (when (is-valid-token? user-row app decrypted-token)
+      (let [{:keys [table_id use_token] :as user-props} (user-util/get-user-props)
+            failure-event (if (= token-type "login") "login_failed" "email_link_failed")
+            user-row (audit/call-recording-failure
+                       user-props failure-event email
+                       #(user-util/table-get-from-email-check-enabled-and-validate table_id email fetch-spec))]
           (cond
+            (not (is-valid-token? user-row app decrypted-token))
+            (do
+              (audit/record-event! user-props failure-event email {:reason "Invalid or expired link"})
+              nil)
+
             (and use_token (= token-type "login"))
             ;; Token login is enabled in this app: Log in.
             (do
               (swap! session-state assoc-in [:users :logged-in-id] (user-util/user-row->v1-id-str user-row))
+              (audit/record-event! user-props "login" email)
               ; Return the logged-in user
               user-row)
 
@@ -453,7 +484,12 @@
             (do
               (swap! session-state assoc-in [:users :password-reset-user-id] (user-util/user-row->v1-id-str user-row))
               ; The user is still not logged in, so only reveal that this worked and nothing more
-              true)))))))
+              true)
+
+            :else
+            (do
+              (audit/record-event! user-props failure-event email {:reason "This kind of email link is not enabled"})
+              nil))))))
 
               ;; TODO: Add token type for email verification
 
@@ -523,11 +559,12 @@
                                  :enabled     (boolean enable_automatically)
                                  :email       (.toLowerCase email)})
         new-user (user-util/add-new-user table_id attributes (table-rpc/validate-fetch-request fetch))]
-    (if (required-permission->can-login-automatically? required-permission user-props)
-      (do
-        (user-util/validate-enabled-user! (user-util/row-to-map new-user))
-        (login! new-user remember))
-      new-user)))
+    (when (required-permission->can-login-automatically? required-permission user-props)
+      (user-util/validate-enabled-user! (user-util/row-to-map new-user))
+      (login! new-user remember))
+    ;; Commit callbacks run newest first, so registering this after login! logs it before the login.
+    (anvil-util/call-when-committed (db) #(audit/record-event! user-props "signup" (:email attributes)))
+    new-user))
 
 
 (defn signup-common-from-email [required-permission email {:keys [table_id] :as user-props} kws & {:keys [attrs] :as opts}]
@@ -550,12 +587,14 @@
   (let [{:keys [table_id allow_signup] :as user-props} (user-util/get-user-props)
         _ (check-can-use-authentication-method user-props required-permission)
         current-user-email (get-and-check-current-user-email-from-required-permission required-permission)
-        fetch-spec (table-rpc/validate-fetch-request fetch)
-        user-row (user-util/table-get-from-email-check-enabled-and-validate table_id current-user-email fetch-spec)]
-    (cond
-      user-row (login! user-row remember)
-      allow_signup (signup-common-from-email required-permission current-user-email user-props kws)
-      :else (throw+ {:anvil/server-error "Not a registered user" :type "anvil.users.AuthenticationFailed"}))))
+        fetch-spec (table-rpc/validate-fetch-request fetch)]
+    (audit/call-recording-login-failure
+      user-props current-user-email
+      #(let [user-row (user-util/table-get-from-email-check-enabled-and-validate table_id current-user-email fetch-spec)]
+         (cond
+           user-row (login! user-row remember)
+           allow_signup (signup-common-from-email required-permission current-user-email user-props kws)
+           :else (throw+ {:anvil/server-error "Not a registered user" :type "anvil.users.AuthenticationFailed"}))))))
 
 
 (def login-with-google (partial login-common :use_google))
@@ -659,6 +698,7 @@
     ;; We're only allowed to call this from the client if logging in with a token is enabled. We can call this from the server either way.
     (check-can-use-token user-props)
     (check-non-empty-email email)
+    (audit/record-event! user-props "login_link_requested" email)
     (let [user-row (user-util/table-get-from-email-check-enabled-and-validate table_id email)]
       (check-user-exists user-row)
       (send-login-token-link user-props email))))
@@ -689,6 +729,7 @@
 (defn send-mfa-reset-email [_kws email]
   (let [{:keys [table_id] :as user-props} (user-util/get-user-props)]
     (check-non-empty-email email)
+    (audit/record-event! user-props "mfa_reset_requested" email)
     (let [user-row (try+
                      (user-util/table-get-from-email-check-enabled-and-validate table_id email)
                      (catch #(= "anvil.users.AccountIsNotEnabled" (:type %)) _
@@ -762,6 +803,7 @@
   (let [{:keys [table_id] :as user-props} (user-util/get-user-props)]
     (check-can-use-email user-props)
     (check-non-empty-email email)
+    (audit/record-event! user-props "password_reset_requested" email)
     (if (user-util/table-get-from-email-check-enabled-and-validate table_id email)
       (do-send-password-reset-email! user-props email)
       (when-not runtime-conf/dont-confirm-emails-during-auth?
@@ -826,11 +868,15 @@
 
     (when-not email-reset-user
       ;; Don't require old password when resetting by token.
-      (check-old-password user-row old-password))
+      (audit/call-recording-failure
+        user-props "password_change_failed" (user-util/get-in-user-row user-row :email)
+        #(check-old-password user-row old-password)))
     (check-secure-password user-props new-password)
 
     (swap! rpc-util/*session-state* assoc-in [:users :password-reset-user-id] nil)
     (update-user-row-after-password-reset user-props user-row new-password email-reset-user)
+    (audit/record-event! user-props (if email-reset-user "password_reset" "password_changed")
+                         (user-util/get-in-user-row user-row :email))
     (invalidate-all-session-logins v1-row-id-str)
     true))
 
@@ -895,7 +941,9 @@
 
 (defn get-current-user [{:keys [fetch allow_remembered _anvil_test_tell_me_if_reset_requested]} & args]
   (let [user-props (user-util/get-user-props)
-        fetch-spec (table-rpc/validate-fetch-request fetch)]
+        fetch-spec (if fetch
+                     (table-rpc/validate-fetch-request fetch)
+                     runtime-conf/default-user-fetch-spec)]
     (check-whether-reset-requested user-props _anvil_test_tell_me_if_reset_requested)
     (or
       (get-user-from-session user-props fetch-spec)
@@ -981,7 +1029,7 @@
    "anvil.private.users.reset_password"            (rpc-util/wrap-native-fn reset-password)
    "anvil.private.users.cancel_password_reset"     (rpc-util/wrap-native-fn cancel-password-reset)
    "anvil.private.users.send_token_login_email"    (rpc-util/wrap-native-fn send-token-login-email)
-   "anvil.private.users.generate_email_link_token" (rpc-util/wrap-native-fn generate-email-link-token)
+   "anvil.private.users.generate_email_link_token" (rpc-util/wrap-native-fn generate-email-link-token-rpc)
    "anvil.private.users.add_mfa_method"            (rpc-util/wrap-native-fn add-mfa-method)
    "anvil.private.users.get_available_mfa_types"   (rpc-util/wrap-native-fn get-available-mfa-types)
    "anvil.private.users.get_enabled_mfa_types"     (rpc-util/wrap-native-fn get-enabled-mfa-types)

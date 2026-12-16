@@ -365,7 +365,10 @@
 
 (defonce validate-enabled-user! (fn [user-map]))
 
-(def set-users-impl! (hook-util/hook-setter #{validate-enabled-user!}))
+;; The platform server replaces this with a check of the app owner's plan.
+(defonce audit-logging-allowed? (fn [session-state app-id] true))
+
+(def set-users-impl! (hook-util/hook-setter #{validate-enabled-user! audit-logging-allowed?}))
 
 (defn- table-get-by-email
   ([table-id email fetch-spec] (table-get-by-email table-id email fetch-spec true))

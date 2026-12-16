@@ -113,3 +113,13 @@ class WrappedList(list):
         return self.__class__(deepcopy(list(self)))
 
 
+def _call_chain_supports_protocol_version(call_context, protocol_version):
+    """Return whether every browser or Uplink caller supports protocol_version."""
+    # Browser-side and local calls may have no incoming call stack.
+    call_stack = getattr(call_context, "call_stack", None) or ()
+    for frame in call_stack:
+        if frame.type not in ("browser", "uplink", "client-uplink"):
+            continue
+        if frame.protocol_version is None or frame.protocol_version < protocol_version:
+            return False
+    return True

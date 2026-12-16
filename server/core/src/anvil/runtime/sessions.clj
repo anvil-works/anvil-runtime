@@ -426,38 +426,41 @@
                                                                   {:session session, :cookie-token supplied-cookie-token})) ;; TODO: We should probably clear the URL token here. Maybe.
                                                               ;; Else, this is an invalid session
                                                               {:session (create-blank-session (and supplied-cookie-token (not= supplied-cookie-token "")))})))]
-    ;; First look for a session token in the URL
-    (if-let [supplied-url-token (not-empty (get-in request [:params :_anvil_session]))]
-      ;; If we specified a valid URL token, load the session from it.
-      (or (when-let [[session id] (load-session-by-token supplied-url-token #(do
-                                                                               (log/trace "Looking through URL tokens on session" (.hashCode %) (pr-str (get-in % [::tokens])) "for" (pr-str supplied-url-token))
-                                                                               (cons (get-in % [::tokens :url])
+    ;; Client test runs always start a fresh session so cookies from another session on the same host can't leak in.
+    (if (= "/_/run-client-tests" (:uri request))
+      {:session (create-blank-session false)}
+      ;; First look for a session token in the URL
+      (if-let [supplied-url-token (not-empty (get-in request [:params :_anvil_session]))]
+        ;; If we specified a valid URL token, load the session from it.
+        (or (when-let [[session id] (load-session-by-token supplied-url-token #(do
+                                                                                 (log/trace "Looking through URL tokens on session" (.hashCode %) (pr-str (get-in % [::tokens])) "for" (pr-str supplied-url-token))
+                                                                                 (cons (get-in % [::tokens :url])
                                                                                        (get-in % [::tokens :tmp]))))]
-            (log/trace "Found session" id)
-            (when (session-matches-app-and-env? request session)
-              (log/trace "Session matches" id)
-              {:session      session, :url-token supplied-url-token
-               ;; Special case: allow URL->Cookie fixation for temp tokens only (PDF rendering is weird)
-               :cookie-token (when (contains? (get-in @session [::tokens :tmp]) supplied-url-token)
-                               supplied-url-token)}))
+              (log/trace "Found session" id)
+              (when (session-matches-app-and-env? request session)
+                (log/trace "Session matches" id)
+                {:session      session, :url-token supplied-url-token
+                 ;; Special case: allow URL->Cookie fixation for temp tokens only (PDF rendering is weird)
+                 :cookie-token (when (contains? (get-in @session [::tokens :tmp]) supplied-url-token)
+                                 supplied-url-token)}))
 
-          ;; If we specified a burned URL token, load the session from the cookie, but only if it is the same session.
-          (do
-            (when-let [[session id] (load-session-by-token supplied-url-token (fn [s]
-                                                                                (log/trace "Looking through burned tokens on session" (.hashCode s) (pr-str (get-in s [::tokens])) "for" (pr-str supplied-url-token))
-                                                                                [(get-in s [::tokens :burned])]))]
-              (log/trace "Found session for cookie match" id)
-              (let [cookie-session (get-session-from-cookie-token-or-create-blank)]
-                (when (= (:session cookie-session) session)
-                  (log/trace "Cookie session matches" id)
-                  cookie-session))))
+            ;; If we specified a burned URL token, load the session from the cookie, but only if it is the same session.
+            (do
+              (when-let [[session id] (load-session-by-token supplied-url-token (fn [s]
+                                                                                  (log/trace "Looking through burned tokens on session" (.hashCode s) (pr-str (get-in s [::tokens])) "for" (pr-str supplied-url-token))
+                                                                                  [(get-in s [::tokens :burned])]))]
+                (log/trace "Found session for cookie match" id)
+                (let [cookie-session (get-session-from-cookie-token-or-create-blank)]
+                  (when (= (:session cookie-session) session)
+                    (log/trace "Cookie session matches" id)
+                    cookie-session))))
 
-          ;; If we specified a non-empty url token, it's an invalid session; otherwise it's just blank
-          (do (log/trace "No matches anywhere")
-              {:session (create-blank-session (not= supplied-url-token ""))}))
+            ;; If we specified a non-empty url token, it's an invalid session; otherwise it's just blank
+            (do (log/trace "No matches anywhere")
+                {:session (create-blank-session (not= supplied-url-token ""))}))
 
-      ;; No URL token? Look for a session from a cookie instead.
-      (get-session-from-cookie-token-or-create-blank))))
+        ;; No URL token? Look for a session from a cookie instead.
+        (get-session-from-cookie-token-or-create-blank)))))
 
 (defn with-app-session [get-cookie-name]
   [(fn [req]

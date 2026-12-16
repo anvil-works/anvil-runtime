@@ -1,7 +1,9 @@
 {
   "name": "oss-runtime-client",
   "version": "1.0.0",
+  "type": "module",
   "dependencies": {
+    "@anvil-works/skulpt-pytest": "0.0.1-canary.4",
     "animate.css": "^3.5.2",
     "bootstrap": "3.4.1",
     "jquery": "3.7.1",
@@ -38,17 +40,17 @@
   "scripts": {
     "test": "rstest test",
     "test:watch": "rstest test --watch",
-    "typecheck": "pnpm run typecheck:fast",
-    "typecheck:tsc": "pnpm exec tsc --noEmit -p tsconfig.ci.json --pretty false",
-    "typecheck:fast": "pnpm exec tsgo --noEmit -p tsconfig.ci.json --pretty false",
-    "typecheck:full": "pnpm exec tsc --noEmit -p tsconfig.json --pretty false",
-    "typecheck:full:metrics": "node ./scripts/typecheck-full-metrics.mjs",
-    "typecheck:ide-deps": "pnpm exec tsc -p tsconfig.ide-deps.json --pretty false && node ./scripts/copy-ide-deps-dts.mjs",
-    "watch": "npm run build-dev --watch",
-    "watch-py": "nodemon --watch py --ext py --exec 'npm run package-py'",
+    "typecheck": "tsgo --noEmit -p tsconfig.ci.json --pretty false",
+    "typecheck:tsc": "tsc --noEmit -p tsconfig.ci.json --pretty false",
+    "typecheck:fast": "tsgo --noEmit -p tsconfig.ci.json --pretty false",
+    "typecheck:full": "tsc --noEmit -p tsconfig.json --pretty false",
+    "typecheck:full:metrics": "node ./scripts/typecheck-full-metrics.ts",
+    "typecheck:ide-deps": "tsc -p tsconfig.ide-deps.json --pretty false && node ./scripts/copy-ide-deps-dts.ts",
+    "watch": "rsbuild --mode=development build --watch",
+    "watch-py": "nodemon --watch py --ext py --exec 'node ./scripts/package-py.ts'",
     "build-dev": "rsbuild --mode=development build",
     "build": "rsbuild --mode=production build",
-    "prebuild": "npm run package-py",
-    "package-py": "node ./scripts/package-py.js"
+    "prebuild": "node ./scripts/package-py.ts",
+    "package-py": "node ./scripts/package-py.ts"
   }
 }

@@ -1,5 +1,6 @@
 import {
     chainOrSuspend,
+    type pyBaseException,
     pyCall,
     pyCallOrSuspend,
     pyNone,
@@ -10,7 +11,7 @@ import {
     suspensionToPromise,
     toPy,
 } from "@Sk";
-import { anvilServerMod, reportError } from "@runtime/runner/py-util";
+import { type AnvilErrorInfo, anvilServerMod, reportError, withAnvilErrorInfo } from "@runtime/runner/py-util";
 import PyDefUtils from "PyDefUtils";
 import { updateReplState } from "../../runner/logging";
 import { pyNamedExceptions, pyServerEventHandlers } from "./constants";
@@ -24,6 +25,7 @@ import {
     outstandingRequests,
     requestSuspensions,
 } from "./rpc";
+import { handleTestEventAck } from "./test-events";
 import { VtGlobals } from "./types";
 
 interface ChunkData {
@@ -60,12 +62,7 @@ export interface ErrorData {
     id?: string;
     objects?: any;
     vt_global?: VtGlobals;
-    error: {
-        type: string;
-        message: string;
-        trace: [string, string][];
-        portableException?: any;
-    };
+    error: AnvilErrorInfo & { portableException?: pyBaseException };
 }
 
 export function handleOutput(d: any) {
@@ -311,6 +308,8 @@ export function handleMessage(data: any) {
             return handleChunkHeader(d);
         case d.type === "MEDIA_ERROR":
             return handleMediaError(d);
+        case d.type === "CLIENT_TEST_EVENT_ACK":
+            return handleTestEventAck(d);
         case d.id && ("response" in d || "error" in d):
             return handleResponse(d);
         case !!d.event:
@@ -332,11 +331,12 @@ export function handleMessage(data: any) {
     }
 }
 
-export const assembleException = function ({ error }: any) {
-    const { type, message, trace } = error;
+export const assembleException = function ({ error }: ErrorData) {
+    // The runner posts this metadata to the IDE, where Python objects cannot be cloned.
+    const { portableException, ...errorObj } = error;
+    const { type, message, trace } = errorObj;
     const exceptionType = pyNamedExceptions[type] || anvilServerMod.AnvilWrappedError;
-    const exception =
-        error.portableException || pyCall(exceptionType, [new pyStr(message || "[unexpected error]")]);
+    const exception = portableException || pyCall(exceptionType, [new pyStr(message || "[unexpected error]")]);
 
     if (trace && exception.traceback) {
         for (const [filename, lineno] of trace) {
@@ -344,6 +344,5 @@ export const assembleException = function ({ error }: any) {
             exception.traceback.push({ filename, lineno, fromServer: true });
         }
     }
-    exception._anvil = { errorObj: error };
-    return exception;
+    return withAnvilErrorInfo(exception, errorObj);
 };

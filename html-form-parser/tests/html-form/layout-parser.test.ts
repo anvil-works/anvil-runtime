@@ -485,12 +485,10 @@ describe("parseLayoutHtml", () => {
                     type: "HtmlComponent",
                     name: "fragment_1",
                     properties: {
-                        html: normalizeMultiline(`<div>
-    <article>
-        <anvil-dropzone name="<dropzone>"></anvil-dropzone>
-    </article>
+                        html: normalizeMultiline(`<article>
     <anvil-dropzone name="<dropzone>"></anvil-dropzone>
-</div>`),
+    <anvil-dropzone name="<dropzone>"></anvil-dropzone>
+</article>`),
                     },
                     components: [
                         {

@@ -204,6 +204,4 @@ function strToUTF8Arr (sDOMStr) {
 
 }
 
-if (typeof module !== "undefined") {
-    module.exports = { base64EncStr, base64DecToStr, base64DecToArr, base64EncArr };
-}
+export { base64EncStr, base64DecToStr, base64DecToArr, base64EncArr };

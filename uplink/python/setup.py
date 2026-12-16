@@ -24,7 +24,7 @@ setup(
     # the version across setup.py and the project code, see
     # https://packaging.python.org/en/latest/single_source_version.html
 
-    version='0.7.1',
+    version='0.8.0',
 
     description='The Anvil server uplink library',
     long_description=long_description,
